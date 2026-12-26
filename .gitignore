@@ -1,0 +1,7 @@
+# macOS
+.DS_Store
+
+# Build output: produced by scripts/build.sh and uploaded as a CI artifact.
+dist/
+*.dylib
+*.o
