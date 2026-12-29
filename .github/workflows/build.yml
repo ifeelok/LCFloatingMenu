@@ -50,6 +50,9 @@ jobs:
       # Idempotent on purpose: the release is usually created locally first, and a
       # plain `gh release create` on an existing tag exits non-zero, which would
       # report a false failure for a build that actually succeeded.
+      #
+      # The body always ends with the FM_VERSION/FM_COMMIT block the in-app updater
+      # requires; any stale copy of those lines is replaced rather than duplicated.
       - name: Publish release
         if: ${{ inputs.publish_tag != '' }}
         env:
@@ -57,11 +60,19 @@ jobs:
         run: |
           set -euo pipefail
           tag="${{ inputs.publish_tag }}"
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --verify-tag \
-              dist/LCFloatingMenu.dylib dist/SHA256SUMS.txt
-          else
+          existing="$(gh release view "$tag" --json body -q .body 2>/dev/null || true)"
+          {
+            printf '%s\n' "$existing" | grep -vE '^(FM_VERSION|FM_COMMIT|FM_TAG)=' || true
+            printf '\n'
+            bash scripts/release_meta.sh "$tag"
+          } > "$RUNNER_TEMP/release-body.md"
+          if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" \
               dist/LCFloatingMenu.dylib dist/SHA256SUMS.txt --clobber
+            gh release edit "$tag" --notes-file "$RUNNER_TEMP/release-body.md"
+          else
+            gh release create "$tag" --verify-tag --title "$tag" \
+              --notes-file "$RUNNER_TEMP/release-body.md" \
+              dist/LCFloatingMenu.dylib dist/SHA256SUMS.txt
           fi
           gh release view "$tag"

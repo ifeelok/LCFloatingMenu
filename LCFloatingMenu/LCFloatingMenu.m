@@ -32,7 +32,7 @@
 
 // Semantic version is maintained here; the exact source commit is embedded
 // automatically by LCOrbit/Build/build.sh for reliable update comparison.
-#define FM_MENU_VERSION @"1.0.49"
+#define FM_MENU_VERSION @"1.2.1"
 #ifndef FM_BUILD_COMMIT
 #define FM_BUILD_COMMIT @"unknown"
 #endif
@@ -45,17 +45,18 @@ void FMGestureDiagInstall(NSString *detail);
 void FMGestureDiagRoute(NSString *detail);
 void FMGestureDiagConfig(NSString *detail);
 void FMGestureDiagLanding(NSString *detail);
-static NSString *const FMRepositoryURL=@"https://github.com/dompling/LC-SS-widget-export";
-static NSString *const FMUpdateAPI=@"https://api.github.com/repos/dompling/LC-SS-widget-export/releases/tags/fm-latest";
+static NSString *const FMRepositoryURL=@"https://github.com/" LCOrbitReleaseRepo;
+static NSString *const FMUpdateAPI=LCOrbitAPIRepoPrefix @"/releases/latest";
 static NSString *const FMUpdateCacheVersion=@"LCFloatingMenu.updateIndicator.latestVersion";
 static NSString *const FMUpdateCacheTime=@"LCFloatingMenu.updateIndicator.lastAttempt";
 static NSString *const FMUpdateCacheSuccess=@"LCFloatingMenu.updateIndicator.lastSuccess";
 static NSString *const FMUpdateCacheRelease=@"LCFloatingMenu.updateIndicator.release";
 static NSString *const FMUpdateReleaseAvailable=@"LCFloatingMenuUpdateReleaseAvailable";
 // Both the indicator and Settings use the same validated release metadata.
-// fm-latest may contain only workflow metadata; its matching version tag
-// holds the user-facing notes. A notes fetch failure still preserves a valid
-// downloadable release and explicitly says notes are unavailable.
+// Releases are published from version tags (v1.2.0 ...), so "latest" already
+// carries the notes; the tag lookup below stays only as a fallback. A notes fetch
+// failure still preserves a valid downloadable release and says notes are
+// unavailable.
 static NSUInteger FMUpdateRequestSequence=0;
 static NSUInteger FMUpdateAcceptedSequence=0;
 static void FMFetchUpdateRelease(NSTimeInterval timeout,void (^completion)(NSDictionary *,NSError *,NSUInteger)) {
@@ -76,7 +77,9 @@ static void FMFetchUpdateRelease(NSTimeInterval timeout,void (^completion)(NSDic
         if(![release[@"notes"] isEqualToString:@"此版本未提供更新说明。"])
             {completion(release,nil,sequence);return;}
         NSString *version=release[@"version"];
-        NSURL *notesURL=[NSURL URLWithString:[@"https://api.github.com/repos/dompling/LC-SS-widget-export/releases/tags/"
+        // Only reached when the primary response carried no notes: the release body
+        // is fetched from the version tag itself.
+        NSURL *notesURL=[NSURL URLWithString:[LCOrbitAPIRepoPrefix @"/releases/tags/"
             stringByAppendingString:version]];
         NSURLRequest *notesRequest=[LCOrbitGitHub requestForURL:notesURL timeout:timeout error:nil];
         if(!notesRequest) {completion(release,nil,sequence);return;}
@@ -2253,6 +2256,8 @@ static BOOL FMNativeBeadHiddenState(void);
 static void FMSetNativeBeadHiddenFromSettings(BOOL hidden);
 // Host-side listener for Guest visibility gestures; defined with that section.
 static void FMInstallGuestBeadToggleListener(void);
+// Applies "启动时隐藏" once per process, before anything reads the bead state.
+static void FMApplyStartHiddenOnce(void);
 @implementation FMManager {
     CGPoint _panStartPoint;
     CGPoint _panOriginalCenter;
@@ -2398,13 +2403,13 @@ static NSUInteger FMLogInstallSkip(NSString *reason) {
     self.overlayView.overrideUserInterfaceStyle=FMMenuOverride();
     self.orbY=Clamp(FloatPref(@"orbY",.50),.10,.90);
     self.left=BoolPref(@"onLeft",NO);
-    // One-time migration from the hidden-by-default build: make the bead
-    // visible on upgrade unless the user explicitly set startHidden.
-    if(!BoolPref(@"visibilityDefaultsV2",NO)) {
-        SetPref(@"visibilityDefaultsV2",@(YES));
-        if([HostDefaults() objectForKey:Pref(@"startHidden")]==nil)
-            SetPref(@"orbHidden",@(NO));
-    }
+    // Removed: this "one-time migration" ran inside installIfPossible, which is
+    // called from several scene-activation paths, and it read its own guard through
+    // BoolPref. Inside a preference snapshot a just-written flag is not visible to
+    // later reads, so the block could fire repeatedly and write orbHidden=NO over
+    // the user's stored choice on every entry into an App - which is exactly the
+    // "hide the bead, reopen LC, it is back again" report. FMOrbHidden() already
+    // resolves absent keys to a sane default, so no seeding is needed here.
     self.page=@"apps";
     self.apps=InstalledAppsCached();
     [self rememberCurrentApp];
@@ -5446,7 +5451,7 @@ static void FMDrawAppIcon(UIView *box,NSDictionary *app,CGFloat size,BOOL curren
         [self section:@"悬浮控件" sub:nil in:s];
         [self settingHapticSlider:s];
         [self spacer:s size:14];
-        [self section:@"显示与隐藏" sub:@"隐藏后不遮挡画面，可随时用开关或手势恢复；长按「数据管理」或双指长按 1.2 秒也能进入设置。双击=双指双击，右滑=右侧滑入，长按=右缘长按 0.8 秒（不依赖多点触控，最可靠），组合=全部方式。切换微珠显隐时会有触觉反馈。" in:s];
+        [self section:@"显示与隐藏" sub:@"隐藏后不遮挡画面，可随时用开关或手势恢复；长按「数据管理」或双指长按 1.2 秒也能进入设置。双击=双指双击，右滑=右侧滑入，长按=右缘长按 0.8 秒（不依赖多点触控，最可靠），组合=全部方式。切换微珠显隐时会有触觉反馈。「隐藏微珠」记住当前状态并在下次启动后保持；「启动时隐藏」每次进入 LC 都从隐藏开始，本次仍可随时恢复。" in:s];
         UIView *swHide=[self switchRowWithTitle:@"隐藏微珠" key:@"orbHidden" defaultValue:FMOrbHidden() tag:28];
         UIView *swStartHidden=[self switchRowWithTitle:@"启动时隐藏" key:@"startHidden" defaultValue:NO tag:29];
         UIView *swGesture=[self switchRowWithTitle:@"手势呼出/隐藏" key:@"gestureVisibilityEnabled" defaultValue:YES tag:30];
@@ -6644,7 +6649,9 @@ static UIImage *FMCreateWinterSnowImage(FMSnowflakeStyle style) {
         if(sw.isOn) { self.appsScrollOffset=0; [self rememberCurrentApp]; }
         FMLog(@"recent-apps-first",sw.isOn?@"on":@"off");
     }
-    if(sw.tag==29) SetPref(@"orbHidden",@(sw.isOn));
+    // Turning "启动时隐藏" off used to write orbHidden as well, so switching it off
+    // force-showed a bead the user had hidden on purpose, and switching it on silently
+    // rewrote the manual hide. FMApplyStartHiddenOnce() owns the startup effect now.
     if(sw.tag==32) FMSetNativeBeadHiddenFromSettings(sw.isOn);
     if(sw.tag==3||sw.tag==7||sw.tag==8||sw.tag==28||sw.tag==29||sw.tag==30) [self draw];
 }
@@ -7807,7 +7814,7 @@ static BOOL sHasAttemptedAutoLaunch=NO;
         [access.heightAnchor constraintEqualToConstant:60].active=YES;
     }
     UIControl *repository=[self navigationRow:@"GitHub 仓库"
-        subtitle:@"github.com/dompling/LC-SS-widget-export"
+        subtitle:[@"github.com/" stringByAppendingString:LCOrbitReleaseRepo]
         symbol:@"link.circle.fill"
         badgeColor:[UIColor colorWithRed:0/255.0 green:122/255.0 blue:255/255.0 alpha:1.0]
         action:@selector(openRepository)];
@@ -9296,6 +9303,7 @@ static UIView *FMDockCard(UIStackView *rows) {
     FMLog(@"dylib-loaded",[NSString stringWithFormat:@"orbit-module build=%@ context=%@",
         FMCommitSummary(),hostUI?@"lc-host":@"guest"]);
     if(hostUI) FMLog(@"host-ready",@"JSON configuration and logs in Documents/LCOrbit");
+    if(hostUI) FMApplyStartHiddenOnce();
     if(hostUI) FMInstallGuestBeadToggleListener();
     FMGestureDiagConfig([NSString stringWithFormat:@"host=%d guest=%@ orbHidden=%d startHidden=%d "
         @"gestureEnabled=%d nativeHidden=%d logPath=%@",
@@ -9418,6 +9426,8 @@ static BOOL FMNativeBeadHiddenState(void) {
 // stale NO made the bead pop back). Instead the Guest posts a one-shot *toggle
 // request* identified by a nonce, and the host flips its own `orbHidden`.
 static NSString *const FMGuestToggleKey=@"LCFMBeadToggleNonce";
+// The applied marker lives beside the request, in the same App Group defaults.
+static NSString *const FMGuestToggleAppliedKey=@"LCFMBeadToggleApplied";
 static CFStringRef const FMGuestToggleDarwin=CFSTR("com.kdt.livecontainer.fmbead.toggle");
 static NSUserDefaults *FMSharedPrefs(void) {
     SEL sel=NSSelectorFromString(@"lcSharedDefaults");
@@ -9437,13 +9447,21 @@ static void FMToggleHostBeadFromGuest(void) {
         [nonce substringToIndex:8],FMSceneSnapshot(),FMGestureLastTriggerSource()]);
 }
 // Host side. `trigger` names the wake-up path so a lost notification is visible.
-static NSString *FMAppliedGuestToggle=nil;
+// The request nonce is stored in the App Group, so it survives LC being killed.
+// Remembering "already applied" in a process-static made every fresh launch treat the
+// last request of the previous session as new: at startup the bead has not been drawn,
+// so toggleOrbHidden fell into its "show" branch and stored orbHidden=NO - which is why
+// hiding the bead never survived a restart. Persisting the marker next to the request
+// makes the drain idempotent across processes, and a request that raced in while we were
+// applying is still applied by the next drain instead of being swallowed.
 static void FMApplyGuestBeadToggle(NSString *trigger) {
     if(!FMHostUI()) return;
-    NSString *nonce=[FMSharedPrefs() stringForKey:FMGuestToggleKey];
+    NSUserDefaults *shared=FMSharedPrefs();
+    NSString *nonce=[shared stringForKey:FMGuestToggleKey];
     if(!nonce.length) return;
-    if([nonce isEqualToString:FMAppliedGuestToggle?:@""]) return;
-    FMAppliedGuestToggle=nonce;
+    if([nonce isEqualToString:[shared stringForKey:FMGuestToggleAppliedKey]?:@""]) return;
+    [shared setObject:nonce forKey:FMGuestToggleAppliedKey];
+    [shared synchronize];
     // Only toggleOrbHidden may change the state: it owns the guard chain (mounted
     // overlay, settings page, menu mode) and writes orbHidden itself. Flipping the
     // preference here as well would cancel the toggle out.
@@ -9459,6 +9477,21 @@ static void FMGuestToggleChanged(CFNotificationCenterRef center,void *observer,C
 }
 static void FMToggleNativeBeadVisibility(void) {
     FMToggleHostBeadFromGuest();
+}
+// FMOrbHidden() consults `startHidden` only as the fallback for a missing `orbHidden`,
+// and the first toggle ever stores orbHidden explicitly. So from then on the switch was
+// read but never acted on: with orbHidden=NO and startHidden=YES the bead still appeared
+// at launch. Seeding once per process makes the row mean what it says, while leaving the
+// user free to restore the bead during that session. The guard is a process-static on
+// purpose - an earlier "one-time" block here used a preference as its own guard and, read
+// through a preference snapshot, fired repeatedly and destroyed the stored state.
+static BOOL FMStartHiddenSeeded;
+static void FMApplyStartHiddenOnce(void) {
+    if(FMStartHiddenSeeded) return;
+    FMStartHiddenSeeded=YES;
+    if(!BoolPref(@"startHidden",NO) || BoolPref(@"orbHidden",NO)) return;
+    SetPref(@"orbHidden",@YES);
+    FMLog(@"visibility-gesture",@"start-hidden-seed app=hidden to:startup");
 }
 // Registered from the host bootstrap (not a constructor) because FMHostUI() is only
 // meaningful once LCBootstrap has run.

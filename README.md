@@ -63,17 +63,30 @@
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
-| `LCFloatingMenu.orbHidden` | `false` | 当前是否隐藏微珠 |
-| `LCFloatingMenu.startHidden` | `false` | 启动时隐藏 |
+| `LCFloatingMenu.orbHidden` | `false` | 当前是否隐藏微珠。**会跨启动保留** |
+| `LCFloatingMenu.startHidden` | `false` | 启动时隐藏：开启后每次进入 LC 都从隐藏开始（本次会话内仍可恢复） |
 | `LCFloatingMenu.gestureVisibilityEnabled` | `true` | 是否允许手势切换显隐 |
 | `LCFloatingMenu.triggerMode` | UI 序号 | 0 双指双击 / 1 右侧滑入 / 2 右缘长按 / 3 三指 / 4 组合（分段显示顺序） |
 | `LCGuestFloatingSwitcherTriggerV2` | `2` | 手势引擎实际读取的模式：0 双指双击 / 1 右侧滑入 / 2 组合（全部方式）/ 4 三指 / 5 右缘长按 |
 | `LCNativeBeadHiddenV1` | `false` | 共享配置。LiveProcess 客体里请求隐藏 **LC 自己那颗珠**（宿主应用） |
 | `LCNativeBeadHiddenBundle` | 无 | 上一条的作用域客体 bundle id；缺失或不同则不生效 |
+| `LCFMBeadToggleNonce` | 无 | 共享配置。客体内的手势 → 宿主的**一次切换请求**（不是状态） |
+| `LCFMBeadToggleApplied` | 无 | 上一条已应用到哪个 nonce。**必须与请求同样持久**，否则每次启动都会重放上次请求、把「隐藏」抹成「显示」 |
+
+### 显隐为什么曾经记不住
+
+三处都会把 `orbHidden` 写回 `false`，任一存在就等于「隐藏永不持久」：
+
+1. 挂载时的所谓「一次性迁移」块。它用 `BoolPref` 读自己的守卫，而快照里刚写的值读不到 → 反复触发。
+2. 关闭「启动时隐藏」时连带 `SetPref(@"orbHidden", …)`，把手动隐藏一起抹掉。
+3. 切换请求的 nonce 存在 App Group（**跨进程持久**），而「已应用」只记在进程内静态变量里。LC 重启后旧 nonce 又被当成新请求应用一次；此刻珠子尚未绘制，`toggleOrbHidden` 走「显示」分支并写入 `orbHidden=false`。
+
+对应地：nonce 的「已应用」标记现在与请求同处持久域；「启动时隐藏」改为每次启动**向隐藏方向**播种一次；迁移块与反向写入删除。`scripts/verify_visibility.py` 逐条守住这四点。
+
 
 ### 排查
 
-日志是**纯文本、逐行追加**（`Documents/LCOrbit/logs/runtime.log`，另有轮转文件 `runtime.log.1`；导出会把两者按时间顺序拼接）。不再使用 JSON：旧实现每次写都要全量重序列化，且文件一旦超过上限，读取端直接判定无效并**从空数组重建**，等于静默丢掉全部历史，「记录比实际少」就是这么来的。
+日志是**纯文本、逐行追加**，位于 App Group 共享目录（见下）。不再使用 JSON：旧实现每次写都要全量重序列化，且文件一旦超过上限，读取端直接判定无效并**从空数组重建**，等于静默丢掉全部历史，「记录比实际少」就是这么来的。
 
 行格式（字段定宽、可直接 grep）：
 
@@ -122,7 +135,25 @@ bash scripts/build.sh
 
 脚本串起静态回归检查（`scripts/verify_visibility.py`）、clang 编译、ad-hoc 签名、Mach-O 校验（`scripts/verify_macho.py`）与 SHA256 生成。产物为 thin arm64、iOS 16.0+、`MH_DYLIB`、`@rpath/LCFloatingMenu.dylib`，仅依赖 Apple 系统框架。
 
-**CI**：`.github/workflows/build.yml` 在 `macos-latest` 上，由 push / PR / `v*` tag / 手动触发自动编译，上传 dylib 与校验和为 artifact（保留 30 天）；推送 `v*` tag 会自动创建 Release 并附上产物。
+**CI**：`.github/workflows/build.yml` 在 `macos-latest` 上，**仅手动触发**（`workflow_dispatch`，可选填 `publish_tag` 顺带发布 Release），上传 dylib 与校验和为 artifact（保留 30 天）。GitHub 托管的 macOS 机时对本账号几乎分配不到，push / tag 自动触发只会排队到超时、在运行列表里留下形似构建失败的 `cancelled` 记录。
+
+### 检查更新
+
+更新来源固定为本仓库，且只在宿主（LC 主界面）执行：
+
+- 列表：`https://api.github.com/repos/ifeelok/LCFloatingMenu/releases/latest`
+- 安装包只接受 `https://github.com/ifeelok/LCFloatingMenu/releases/download/<tag>/LCFloatingMenu.dylib`，下载后经 SHA-256 校验、替换、重新签名，失败则回滚
+- 仓库地址集中在 `LCOrbit/Core/LCOrbitGitHub.h` 的 `LCOrbitReleaseRepo`，检查、下载白名单、校验三处都由它拼出，不会再各指一处
+
+Release 正文**必须**带这两行，否则客户端判定「发布信息不完整」而拒绝更新（`scripts/release_meta.sh` 生成，CI 的发布步骤会自动追加）：
+
+```
+FM_VERSION=1.2.1
+FM_COMMIT=<构建所用的 40 位 commit>
+```
+
+`FM_MENU_VERSION`（`LCFloatingMenu.m`）与要发布的 tag 需同步递增；两者不一致时，用户会收到指向自身版本的更新提示。
+
 
 ## 许可
 

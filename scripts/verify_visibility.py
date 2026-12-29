@@ -4,22 +4,27 @@ import pathlib
 import sys
 
 root = pathlib.Path(sys.argv[1])
-menu = (root / "LCFloatingMenu/LCFloatingMenu.m").read_text(encoding="utf-8")
+menu_path = root / "LCFloatingMenu/LCFloatingMenu.m"
+github_path = root / "LCOrbit/Core/LCOrbitGitHub.m"
+github_h_path = root / "LCOrbit/Core/LCOrbitGitHub.h"
+release_path = root / "LCOrbit/Core/LCOrbitUpdateRelease.m"
+gesture_path = root / "LCFloatingMenu/FMVisibilityGesture.m"
+menu = menu_path.read_text(encoding="utf-8")
+github_h = github_h_path.read_text(encoding="utf-8")
 overlay_h = (root / "LCOrbit/Core/LCOrbitOverlayManager.h").read_text(encoding="utf-8")
 overlay_m = (root / "LCOrbit/Core/LCOrbitOverlayManager.m").read_text(encoding="utf-8")
-gesture = (root / "LCFloatingMenu/FMVisibilityGesture.m").read_text(encoding="utf-8")
+gesture = gesture_path.read_text(encoding="utf-8")
 
 checks = [
     ("hidden state helper", "static BOOL FMOrbHidden(void)" in menu),
     ("single visibility predicate", menu.count("FMFloatingMenuVisible()") >= 4),
     ("toggle entry", "- (void)toggleOrbHidden" in menu),
     ("gesture bridge", "void FMTriggerVisibilityToggle(void)" in menu),
-    ("verified gesture engine", "FMVisibilityGestureEntry" in (root / "LCFloatingMenu/FMVisibilityGesture.m").read_text(encoding="utf-8")),
-    ("multi-touch passthrough hook", "lc_switcher_isMultipleTouchEnabled" in (root / "LCFloatingMenu/FMVisibilityGesture.m").read_text(encoding="utf-8")),
+    ("verified gesture engine", "FMVisibilityGestureEntry" in gesture),
+    ("multi-touch passthrough hook", "lc_switcher_isMultipleTouchEnabled" in gesture),
     ("overlay untouched", "touchEventHandler" not in overlay_h and "touchEventHandler" not in overlay_m),
     ("settings keys", all(k in menu for k in ['@"orbHidden"', '@"startHidden"', '@"gestureVisibilityEnabled"', '@"triggerMode"'])),
     ("default visible", 'BoolPref(@"startHidden", NO)' in menu),
-    ("hidden-state migration", 'visibilityDefaultsV2' in menu),
     # "Can show but cannot hide" regression: the toggle must be driven by the
     # real bead view, clear staged preferences, and land visibility explicitly
     # instead of relying on draw's morph/pan guards.
@@ -28,6 +33,22 @@ checks = [
     ("explicit visibility landing", "- (void)applyOrbVisibilityNow" in menu),
     ("toggle uses explicit landing", "[self applyOrbVisibilityNow]" in menu),
     ("gesture windows refreshed", "void FMRefreshVisibilityGestureWindows(void)" in gesture),
+    # "Hide never survives a restart" regression. Three separate writes used to
+    # force orbHidden=NO: the mount-time migration, 启动时隐藏 turned off, and the
+    # startup drain re-applying the previous session's Guest request. Each is guarded.
+    ("mount-time overwrite gone", "visibilityDefaultsV2" not in menu),
+    ("start-hidden seeded once", "static void FMApplyStartHiddenOnce(void)" in menu
+        and "if(hostUI) FMApplyStartHiddenOnce();" in menu),
+    ("start-hidden does not unhide", 'if(sw.tag==29) SetPref(@"orbHidden"' not in menu),
+    ("guest request idempotent across processes",
+        "LCFMBeadToggleApplied" in menu and "FMAppliedGuestToggle" not in menu),
+    # Update plumbing must point at this repository only. A hardcoded upstream path
+    # left in the download allow-list makes our own release unverifiable.
+    ("single release repository", "LCOrbitReleaseRepo" in github_h
+        and "LCOrbitReleaseDownloadPrefix" in github_h),
+    ("no stale upstream release URLs", all(
+        "dompling/LC-SS-widget-export" not in path.read_text(encoding="utf-8")
+        for path in (menu_path, github_path, github_h_path, release_path))),
 ]
 
 failed = [label for label, ok in checks if not ok]
