@@ -62,7 +62,7 @@
 - (void)exportCurrent {
     NSData *data=[self allLogData];
     if(!data.length) { [self showInfo:@"暂无可导出的日志"]; return; }
-    NSString *name=self.tweakAudit?@"LCOrbit-Tweaks.json":@"LCOrbit-Runtime.json";
+    NSString *name=self.tweakAudit?@"LCOrbit-Tweaks.log":@"LCOrbit-Runtime.log";
     NSString *destination=[NSTemporaryDirectory() stringByAppendingPathComponent:name];
     if(![data writeToFile:destination atomically:YES]) {
         [self showInfo:@"准备导出文件失败"]; return;

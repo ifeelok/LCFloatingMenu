@@ -12,7 +12,16 @@ case "$BUILD_COMMIT" in
 esac
 BUILD_COMMIT_FLAG="-DFM_BUILD_COMMIT=@\"$BUILD_COMMIT\""
 
-xcrun clang "$BUILD_COMMIT_FLAG" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 \
+# Uncommitted test builds all share one HEAD, so the commit alone cannot tell
+# two local packages apart. Hash every source file: any code edit changes the
+# stamp, and the stamp is written into the `dylib-loaded` log line.
+SRC_HASH="$(find "$ROOT/LCOrbit" "$ROOT/LCFloatingMenu" -type f \( -name '*.m' -o -name '*.h' \) \
+    | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | cut -c1-8)"
+BUILD_STAMP="${BUILD_COMMIT:0:7}+${SRC_HASH}"
+BUILD_STAMP_FLAG="-DFM_BUILD_STAMP=@\"$BUILD_STAMP\""
+echo "build stamp: $BUILD_STAMP"
+
+xcrun clang "$BUILD_COMMIT_FLAG" "$BUILD_STAMP_FLAG" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 \
     -fobjc-arc -O2 -dynamiclib \
     -framework Foundation -framework UIKit -framework QuartzCore \
     -framework CoreGraphics -framework Security -framework LocalAuthentication \
