@@ -2,6 +2,7 @@
 // UIKit UI is rendered in the current Guest or developer-enabled LC host UI.
 // The host can opt into LC's existing LiveProcess multitasking backend.
 #import <UIKit/UIKit.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <math.h>
 #import <objc/runtime.h>
 #import "../LCOrbit/Core/LCOrbitCore.h"
@@ -35,6 +36,15 @@
 #ifndef FM_BUILD_COMMIT
 #define FM_BUILD_COMMIT @"unknown"
 #endif
+#ifndef FM_BUILD_STAMP
+#define FM_BUILD_STAMP @"unknown"
+#endif
+// Diagnostic sink owned by FMVisibilityGesture.m so the install / landing /
+// routing decisions in this file report through the same channel numbering.
+void FMGestureDiagInstall(NSString *detail);
+void FMGestureDiagRoute(NSString *detail);
+void FMGestureDiagConfig(NSString *detail);
+void FMGestureDiagLanding(NSString *detail);
 static NSString *const FMRepositoryURL=@"https://github.com/dompling/LC-SS-widget-export";
 static NSString *const FMUpdateAPI=@"https://api.github.com/repos/dompling/LC-SS-widget-export/releases/tags/fm-latest";
 static NSString *const FMUpdateCacheVersion=@"LCFloatingMenu.updateIndicator.latestVersion";
@@ -131,6 +141,9 @@ static NSInteger FMVersionCompare(NSString *latest,NSString *installed) {
     return NSOrderedSame;
 }
 static NSString *FMCommitSummary(void) {
+    // Local test builds share one commit, so prefer the source-content stamp.
+    NSString *stamp=FM_BUILD_STAMP;
+    if(stamp.length && ![stamp isEqualToString:@"unknown"]) return stamp;
     NSString *hash=FM_BUILD_COMMIT;
     if(hash.length!=40) return @"未标记构建";
     return [hash substringToIndex:7];
@@ -233,8 +246,15 @@ static NSUserDefaults *FMGestureSharedDefaults(void) {
 }
 static NSInteger FMVisibilityTriggerMode(void) {
     NSInteger m=[FMGestureSharedDefaults() integerForKey:@"LCGuestFloatingSwitcherTriggerV2"];
-    if(m==4) return 3;
-    return (m>=0 && m<=2)?m:2;
+    // UI order: 0 双指双击 / 1 右侧滑入 / 2 右缘长按(engine 5) / 3 三指(engine 4)
+    // / 4 组合(engine 2). Unknown values fall back to combined.
+    switch(m) {
+        case 0:return 0;
+        case 1:return 1;
+        case 5:return 2;
+        case 4:return 3;
+        default:return 4;
+    }
 }
 // 0 关闭，0.5 是此前版本固定的手感，1 为两倍。旧版本只存开/关布尔，缺少
 // hapticStrength 时回退读 haptic：关 → 0，开 → 0.5，于是升级后的默认手感不变。
@@ -252,8 +272,11 @@ static NSString *FMHapticPercent(CGFloat value) {
 // happens and how strong it feels. iOS 13 gained an intensity argument; older
 // systems keep their fixed weight, so callers pass a value that matches the
 // style they picked. The slider's midpoint leaves that value untouched.
-static void FMHaptic(UIImpactFeedbackStyle style,CGFloat intensity) {
+static void FMHapticTagged(NSString *from,UIImpactFeedbackStyle style,CGFloat intensity) {
     CGFloat strength=HapticStrength();
+    // Every buzz is attributed to its caller function. If the user feels a buzz and
+    // A buzz only follows a real visibility change now, so it is already represented
+    // by visibility-gesture / guest-toggle-apply and needs no line of its own.
     if(strength<=0) return;
     CGFloat scaled=Clamp(intensity*strength/.5,0,1);
     UIImpactFeedbackGenerator *generator=[[UIImpactFeedbackGenerator alloc] initWithStyle:style];
@@ -261,6 +284,8 @@ static void FMHaptic(UIImpactFeedbackStyle style,CGFloat intensity) {
     if(@available(iOS 13.0,*)) [generator impactOccurredWithIntensity:scaled];
     else [generator impactOccurred];
 }
+// Records the enclosing function name at each call site without touching them.
+#define FMHaptic(style,intensity) FMHapticTagged(@(__func__),(style),(intensity))
 static CGFloat FloatPref(NSString *key,CGFloat def) {
     id v=FMStaged[Pref(key)] ?: [HostDefaults() objectForKey:Pref(key)];
     return v?[v doubleValue]:def;
@@ -1770,6 +1795,11 @@ static UIImage *FMGuestIconSized(NSDictionary *app, CGFloat pixels) {
 @property(nonatomic,assign) BOOL docksLeft;
 @end
 @implementation FMHitButton
+// UIKit drops a second finger outright when the hit-test view reports
+// multipleTouchEnabled == NO. This transparent hit extension sits on top of the
+// bead and covers the right-edge band, so with the UIButton default (NO) the
+// two-finger and three-finger triggers could never receive their second touch.
+- (BOOL)isMultipleTouchEnabled { return YES; }
 - (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent *)event {
     // The bead is flush against a screen edge: symmetric insets waste half
     // the extra width offscreen. Keep >=44pt on the *inside* of that edge.
@@ -1785,6 +1815,10 @@ static UIImage *FMGuestIconSized(NSDictionary *app, CGFloat pixels) {
 @interface FMCloseHitButton : UIButton
 @end
 @implementation FMCloseHitButton
+// Same reason as FMHitButton: this transparent close area covers part of the
+// right edge while the drawer is open, and the UIButton default of
+// multipleTouchEnabled == NO silently drops the second finger there.
+- (BOOL)isMultipleTouchEnabled { return YES; }
 - (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent *)event {
     CGRect hit=CGRectInset(self.bounds,-8,-8);
     return CGRectContainsPoint(hit,p);
@@ -2213,6 +2247,12 @@ static UIImage *FMLogoBadgeImage(CGFloat diameter) {
     }];
 }
 
+// Defined further below next to the LiveProcess Guest helpers; used by the
+// settings page, which is built earlier in this file.
+static BOOL FMNativeBeadHiddenState(void);
+static void FMSetNativeBeadHiddenFromSettings(BOOL hidden);
+// Host-side listener for Guest visibility gestures; defined with that section.
+static void FMInstallGuestBeadToggleListener(void);
 @implementation FMManager {
     CGPoint _panStartPoint;
     CGPoint _panOriginalCenter;
@@ -2281,20 +2321,45 @@ static UIImage *FMLogoBadgeImage(CGFloat diameter) {
     }
     return nil;
 }
+// These early returns used to be silent, which made "no bead inside a Guest app"
+// impossible to tell apart from "the dylib was never loaded there".
+// Every attempt is recorded: "log once per reason" hid the fact that the Guest
+// kept retrying and failing for a different reason each time, and it made a
+// silent-but-repeated block look identical to a one-time startup race.
+static NSUInteger FMLogInstallSkip(NSString *reason) {
+    static NSUInteger attempts=0;
+    attempts++;
+    FMGestureDiagInstall([NSString stringWithFormat:@"attempt=%lu skipped=%@",
+        (unsigned long)attempts,reason]);
+    return attempts;
+}
 - (void)installIfPossible {
     UIWindowScene *scene=[self foregroundScene];
-    if(!scene || (!GuestInfo() && !FMHostUI())) return;
+    if(!scene) { FMLogInstallSkip(@"no-foreground-scene"); return; }
+    if(!GuestInfo() && !FMHostUI()) { FMLogInstallSkip(@"no-guest-and-not-host"); return; }
     // During scene transitions UIKit can briefly report invalid geometry.
     // Never feed NaN, infinite, or zero dimensions into a CALayer.
     CGRect sceneBounds=scene.coordinateSpace.bounds;
     if(!isfinite(sceneBounds.origin.x) || !isfinite(sceneBounds.origin.y) ||
-       !isfinite(sceneBounds.size.width) || !isfinite(sceneBounds.size.height) ||
-       sceneBounds.size.width<=0 || sceneBounds.size.height<=0) return;
+       sceneBounds.size.width<=0 || sceneBounds.size.height<=0) {
+        FMLogInstallSkip(@"invalid-scene-geometry"); return;
+    }
     SEL sideSel=NSSelectorFromString(@"isSideStore");
     SEL procSel=NSSelectorFromString(@"isLiveProcess");
-    if(![NSUserDefaults respondsToSelector:sideSel] || ![NSUserDefaults respondsToSelector:procSel]) return;
-    if(((BOOL(*)(id,SEL))objc_msgSend)(NSUserDefaults.class,sideSel) ||
-       ((BOOL(*)(id,SEL))objc_msgSend)(NSUserDefaults.class,procSel)) return;
+    if(![NSUserDefaults respondsToSelector:sideSel] || ![NSUserDefaults respondsToSelector:procSel]) {
+        FMLogInstallSkip(@"lc-api-missing"); return;
+    }
+    // LiveProcess guests are SEPARATE processes (verified via log pids) and the
+    // new LC already shows its own dock bead inside them. Mounting FM's orb on
+    // top produced two beads side by side, so the orb stays unmounted here and
+    // the gesture toggles the LC bead itself instead
+    // (FMTriggerVisibilityToggle routes to FMToggleNativeBeadVisibility).
+    if(((BOOL(*)(id,SEL))objc_msgSend)(NSUserDefaults.class,procSel)) {
+        FMLogInstallSkip(@"live-process-native-bead"); return;
+    }
+    if(((BOOL(*)(id,SEL))objc_msgSend)(NSUserDefaults.class,sideSel)) {
+        FMLogInstallSkip(@"sidestore-context"); return;
+    }
     if(self.window && self.window.windowScene != scene) [self detachFromScene];
     FMStyleScene=scene;
     [self observeAppearanceInScene:scene];
@@ -2312,9 +2377,21 @@ static UIImage *FMLogoBadgeImage(CGFloat diameter) {
         [self checkOrbUpdateIfNeeded];
         return;
     }
+    // LiveProcess guests never run LCOrbitCore's bootstrap (it early-returns
+    // on isLiveProcess), so orbitDidStartWithContext: never fires and
+    // orbitContext stays nil — mountModule would then message nil and land
+    // as a silent "rebuilt-failed". Lazily take the context from the shared
+    // core, exactly like openSettingsInScene already does.
+    if(!self.orbitContext) self.orbitContext=[LCOrbitCore sharedCore].context;
     self.overlayView=[self.orbitContext.overlays mountModule:@"FloatingMenu" inScene:scene];
-    if(!self.overlayView) return;
+    if(!self.overlayView) {
+        FMGestureDiagInstall(@"attempt=mount-returned-nil");
+        return;
+    }
     self.window=self.orbitContext.overlays.window;
+    FMGestureDiagInstall([NSString stringWithFormat:@"attempt=mounted win=%@ lvl=%ld bounds=%@",
+        NSStringFromClass(self.window.class),(long)self.window.windowLevel,
+        NSStringFromCGRect(self.window.bounds)]);
     self.lastSystemStyle=FMSystemAppearance();
     self.lastMenuStyle=FMMenuAppearance();
     // Never style Core's shared UIWindow: each module owns only its own layer.
@@ -2844,6 +2921,7 @@ static UIImage *FMLogoBadgeImage(CGFloat diameter) {
 // and draw's in-flight morph/pan guards used to swallow the hide request.
 // Both showed up on device as "double tap shows, but cannot hide".
 extern void FMRefreshVisibilityGestureWindows(void);
+extern NSString *FMGestureLastTriggerSource(void);
 // The gesture must never become a one-way door. Hiding keeps every guard (it
 // must not fire from a half-mounted state); restoring is unconditional, because
 // after a hide there is by definition no bead left to reach the settings page.
@@ -2858,7 +2936,8 @@ extern void FMRefreshVisibilityGestureWindows(void);
         if(self.settingsWindow) { FMLog(@"visibility-gesture",@"skip:settings"); return; }
         if(![LCOrbitMultitask shouldShowFloatingMenu]) { FMLog(@"visibility-gesture",@"skip:menu-off"); return; }
         SetPref(@"orbHidden",@(YES));
-        FMLog(@"visibility-gesture",@"hide");
+        FMLog(@"visibility-gesture",[NSString stringWithFormat:@"hide via:%@ %@",
+            FMGestureLastTriggerSource(),FMSceneSnapshot()]);
         [self applyOrbVisibilityNow];
         return;
     }
@@ -2872,8 +2951,79 @@ extern void FMRefreshVisibilityGestureWindows(void);
     if(self.settingsWindow) [detail appendString:@" over-settings"];
     if(![LCOrbitMultitask shouldShowFloatingMenu]) [detail appendString:@" pending:menu-off"];
     SetPref(@"orbHidden",@(NO));
+    [detail appendFormat:@" via:%@ %@",FMGestureLastTriggerSource(),FMSceneSnapshot()];
     FMLog(@"visibility-gesture",detail.copy);
     [self applyOrbVisibilityNow];
+}
+// Scene map stamped onto every toggle: "有震动但不显示" can mean the toggle
+// landed on an overlay that lives on a different UIWindowScene than the one the
+// user is looking at. Index + activation state + which scene owns FM's window
+// answers that from the log alone.
+static NSString *FMSceneSnapshot(void) {
+    NSMutableArray<NSString *> *out=[NSMutableArray array];
+    if(@available(iOS 13.0,*)) {
+        NSUInteger i=0;
+        for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if(![scene isKindOfClass:UIWindowScene.class]) continue;
+            NSString *st=@"U";
+            switch(scene.activationState) {
+                case UISceneActivationStateForegroundActive:st=@"A";break;
+                case UISceneActivationStateForegroundInactive:st=@"I";break;
+                case UISceneActivationStateBackground:st=@"B";break;
+                default:break;
+            }
+            NSString *keyWin=@"";
+            for(UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if(w.isKeyWindow) {keyWin=[NSString stringWithFormat:@"/%@",NSStringFromClass(w.class)];break;}
+            }
+            [out addObject:[NSString stringWithFormat:@"%lu:%@%@",(unsigned long)i,st,keyWin]];
+            i++;
+        }
+    }
+    FMManager *m=[FMManager shared];
+    NSString *own=@"none";
+    if(@available(iOS 13.0,*)) {
+        NSUInteger i=0;
+        for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if(![scene isKindOfClass:UIWindowScene.class]) continue;
+            if(m.window && m.window.windowScene==(UIWindowScene *)scene) {own=[NSString stringWithFormat:@"%lu",(unsigned long)i];break;}
+            i++;
+        }
+    }
+    return [NSString stringWithFormat:@"scenes=%@ fmOn=%@",
+        out.count?[out componentsJoinedByString:@","]:@"none",own];
+}
+// A toggle that logs success, buzzes, and changes nothing on screen has three
+// possible causes, and the visibility flags alone cannot tell them apart:
+// the bead was never created, it was created outside the visible bounds, or
+// another window is drawn above the overlay. Report all three.
+static NSString *FMOrbLandingReport(BOOL wantVisible) {
+    FMManager *m=[FMManager shared];
+    UIView *orb=m.orb;
+    NSMutableString *s=[NSMutableString stringWithFormat:@"want=%@",wantVisible?@"show":@"hide"];
+    [s appendFormat:@" orb=%@",orb?[NSString stringWithFormat:@"%@ h=%d a=%.2f f=%@",
+        NSStringFromClass(orb.class),orb.hidden,orb.alpha,NSStringFromCGRect(orb.frame)]:@"nil"];
+    UIWindow *win=m.window;
+    if(!win) { [s appendString:@" win=nil"]; return s.copy; }
+    [s appendFormat:@" win=%@ lvl=%ld h=%d a=%.2f b=%@",NSStringFromClass(win.class),
+        (long)win.windowLevel,win.hidden,win.alpha,NSStringFromCGRect(win.bounds)];
+    if(orb){
+        UIView *host=orb.superview;
+        BOOL inside=host?CGRectIntersectsRect(orb.frame,host.bounds):NO;
+        [s appendFormat:@" onOverlay=%d inBounds=%d",(host==m.overlayView),inside];
+    }
+    if(@available(iOS 13.0,*)){
+        NSUInteger above=0; NSString *topName=@"-"; CGFloat top=win.windowLevel;
+        for(UIWindow *w in win.windowScene.windows){
+            if(w==win||w.isHidden||w.alpha<0.01) continue;
+            if(w.windowLevel>=win.windowLevel){
+                above++;
+                if(w.windowLevel>=top){top=w.windowLevel;topName=NSStringFromClass(w.class);}
+            }
+        }
+        [s appendFormat:@" covers=%lu top=%@/%ld",(unsigned long)above,topName,(long)top];
+    }
+    return s.copy;
 }
 // Explicit, idempotent visibility landing that bypasses draw's guards.
 // The pass-through overlay window stays mounted in both states so the passive
@@ -2894,6 +3044,21 @@ extern void FMRefreshVisibilityGestureWindows(void);
     } else {
         [self draw];
     }
+    // Truth check: the state write and the haptic can both succeed while the
+    // screen does not change, so record what actually ended up on screen.
+    // Landing is recorded only when the picture contradicts the state, which is the
+    // one case that otherwise cannot be diagnosed from a distance.
+    {
+        NSString *report=FMOrbLandingReport(visible);
+        BOOL abnormal = visible ? ([report containsString:@"orb=nil"] ||
+                                   [report containsString:@"inBounds=0"] ||
+                                   ![report containsString:@"covers=0"])
+                                : ![report containsString:@"orb=nil"];
+        if (abnormal) FMGestureDiagLanding(report);
+    }
+    // Confirm in both directions with the bead's own haptic slider strength
+    // (FMHaptic scales by HapticStrength; slider off = no feedback).
+    FMHaptic(UIImpactFeedbackStyleMedium,.55);
     FMRefreshVisibilityGestureWindows();
 }
 
@@ -5281,14 +5446,24 @@ static void FMDrawAppIcon(UIView *box,NSDictionary *app,CGFloat size,BOOL curren
         [self section:@"悬浮控件" sub:nil in:s];
         [self settingHapticSlider:s];
         [self spacer:s size:14];
-        [self section:@"显示与隐藏" sub:@"隐藏后不遮挡画面，可随时用开关或手势恢复；长按「数据管理」或双指长按 1.2 秒也能进入设置。" in:s];
+        [self section:@"显示与隐藏" sub:@"隐藏后不遮挡画面，可随时用开关或手势恢复；长按「数据管理」或双指长按 1.2 秒也能进入设置。双击=双指双击，右滑=右侧滑入，长按=右缘长按 0.8 秒（不依赖多点触控，最可靠），组合=全部方式。切换微珠显隐时会有触觉反馈。" in:s];
         UIView *swHide=[self switchRowWithTitle:@"隐藏微珠" key:@"orbHidden" defaultValue:FMOrbHidden() tag:28];
         UIView *swStartHidden=[self switchRowWithTitle:@"启动时隐藏" key:@"startHidden" defaultValue:NO tag:29];
         UIView *swGesture=[self switchRowWithTitle:@"手势呼出/隐藏" key:@"gestureVisibilityEnabled" defaultValue:YES tag:30];
-        UIView *visCard=FMCreateGroupedCard(@[swHide,swStartHidden,swGesture],16);
+        // Escape hatch for LiveProcess Guests: there the plugin never mounts its own
+        // bead and only the gesture engine could undo a hide, so the same control is
+        // exposed here (it requests the host to restore LC's dock bead).
+        // The mirror is refreshed from the shared state first: a Guest's gesture
+        // writes only the shared defaults, so the host-side copy can be stale.
+        SetPref(@"nativeBeadHidden",@(FMNativeBeadHiddenState()));
+        UIView *swNativeBead=[self switchRowWithTitle:@"客体中隐藏 LC 微珠" key:@"nativeBeadHidden"
+                                     defaultValue:FMNativeBeadHiddenState() tag:32];
+        UIView *visCard=FMCreateGroupedCard(@[swHide,swStartHidden,swGesture,swNativeBead],16);
         if(visCard) [s addArrangedSubview:visCard];
         [self spacer:s size:8];
-        UISegmentedControl *visTrigger=[[UISegmentedControl alloc] initWithItems:@[@"双指双击",@"右侧滑入",@"组合",@"三指"]];
+        // 段顺序 = 显示顺序：双击 / 右滑 / 长按 / 三指 / 组合（全部方式）。
+        // 短标签避免 5 段拥挤；全称对应关系写在分区副标题里。
+        UISegmentedControl *visTrigger=[[UISegmentedControl alloc] initWithItems:@[@"双击",@"右滑",@"长按",@"三指",@"组合"]];
         visTrigger.selectedSegmentIndex=FMVisibilityTriggerMode();
         visTrigger.accessibilityLabel=@"呼出与隐藏手势";
         [visTrigger addTarget:self action:@selector(visibilityTriggerChanged:) forControlEvents:UIControlEventValueChanged];
@@ -6401,12 +6576,14 @@ static UIImage *FMCreateWinterSnowImage(FMSnowflakeStyle style) {
     }
 }
 - (void)visibilityTriggerChanged:(UISegmentedControl *)control {
-    NSInteger idx=MAX(0,MIN(3,control.selectedSegmentIndex));
-    NSInteger engineMode=(idx==3)?4:idx; // 3 -> three-finger tap in LCQuickSwitcher enum
+    NSInteger idx=MAX(0,MIN(4,control.selectedSegmentIndex));
+    // UI order → engine enum: 0 双指双击 / 1 右侧滑入 / 2 右缘长按(5) / 3 三指(4) / 4 组合(2).
+    static const NSInteger map[5]={0,1,5,4,2};
+    NSInteger engineMode=map[idx];
     [FMGestureSharedDefaults() setInteger:engineMode forKey:@"LCGuestFloatingSwitcherTriggerV2"];
     [FMGestureSharedDefaults() synchronize];
     SetPref(@"triggerMode",@(idx));
-    FMLog(@"visibility-trigger",@[@"two-finger-double-tap",@"right-edge-swipe",@"combined",@"three-finger-tap"][idx]);
+    FMLog(@"visibility-trigger",@[@"two-finger-double-tap",@"right-edge-swipe",@"right-edge-hold",@"three-finger-tap",@"combined"][idx]);
 }
 - (void)switchChanged:(UISwitch*)sw {
     if(sw.tag==19) {
@@ -6434,6 +6611,7 @@ static UIImage *FMCreateWinterSnowImage(FMSnowflakeStyle style) {
         case 28:key=@"orbHidden";break;
         case 29:key=@"startHidden";break;
         case 30:key=@"gestureVisibilityEnabled";break;
+        case 32:key=@"nativeBeadHidden";break;
         case 4:key=AppPref();break;
         default:return;
     }
@@ -6467,6 +6645,7 @@ static UIImage *FMCreateWinterSnowImage(FMSnowflakeStyle style) {
         FMLog(@"recent-apps-first",sw.isOn?@"on":@"off");
     }
     if(sw.tag==29) SetPref(@"orbHidden",@(sw.isOn));
+    if(sw.tag==32) FMSetNativeBeadHiddenFromSettings(sw.isOn);
     if(sw.tag==3||sw.tag==7||sw.tag==8||sw.tag==28||sw.tag==29||sw.tag==30) [self draw];
 }
 // The per-app bead opacity slider.
@@ -6514,7 +6693,7 @@ static UIImage *FMCreateWinterSnowImage(FMSnowflakeStyle style) {
 - (void)exportLogs {
     FMLog(@"diagnostics-export",@"user-requested");
     NSData *content=[LCOrbitLog dataForKind:@"runtime"];
-    NSString *out=[NSTemporaryDirectory() stringByAppendingPathComponent:@"LCOrbit-Runtime.json"];
+    NSString *out=[NSTemporaryDirectory() stringByAppendingPathComponent:@"LCOrbit-Runtime.log"];
     if(![content writeToFile:out atomically:YES]) {
         [self showMessage:@"导出失败" details:@"无法准备诊断文件"];
         return;
@@ -9112,8 +9291,17 @@ static UIView *FMDockCard(UIStackView *rows) {
             }];
         FMSyncSharedTweaks(nil);
     }
-    FMLog(@"dylib-loaded",hostUI?@"orbit-module context=lc-host":@"orbit-module");
+    // The stamp makes every exported log self-identifying: without it two local
+    // test builds (same git HEAD, different working tree) are indistinguishable.
+    FMLog(@"dylib-loaded",[NSString stringWithFormat:@"orbit-module build=%@ context=%@",
+        FMCommitSummary(),hostUI?@"lc-host":@"guest"]);
     if(hostUI) FMLog(@"host-ready",@"JSON configuration and logs in Documents/LCOrbit");
+    if(hostUI) FMInstallGuestBeadToggleListener();
+    FMGestureDiagConfig([NSString stringWithFormat:@"host=%d guest=%@ orbHidden=%d startHidden=%d "
+        @"gestureEnabled=%d nativeHidden=%d logPath=%@",
+        FMHostUI()?1:0,GuestID()?:@"-",FMOrbHidden()?1:0,BoolPref(@"startHidden",NO)?1:0,
+        BoolPref(@"gestureVisibilityEnabled",YES)?1:0,FMNativeBeadHiddenState()?1:0,
+        [LCOrbitLog pathForKind:@"runtime"]?:@"-"]);
     // Let the rest of TweakLoader complete before auditing loaded images.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1.0*NSEC_PER_SEC)),
                    dispatch_get_main_queue(),^{
@@ -9195,8 +9383,150 @@ void LCFloatingMenuRegisterWithOrbit(LCOrbitCore *core) {
     [LCOrbitHostSettings installWithOpenSettings:^(UIWindowScene *scene) { [[FMManager shared] openSettingsInScene:scene]; }];
 }
 
+// ===== LiveProcess Guest: ask the host to hide/show LC's dock bead =====
+// A LiveProcess Guest is a separate process that never loads LiveContainerSwiftUI,
+// so LC's dock bead cannot be located or hidden from inside it. An earlier
+// revision searched this process's own window hierarchy, always found nothing,
+// and still fired the haptic - which read as "it buzzed but nothing happened".
+// The Guest now only states its intent; LCOrbitMultitaskUI, running in the host
+// that actually draws the dock, applies it and logs the real outcome.
+static BOOL FMGuestIsLiveProcess(void) {
+    SEL procSel=NSSelectorFromString(@"isLiveProcess");
+    return [NSUserDefaults respondsToSelector:procSel] &&
+        ((BOOL(*)(id,SEL))objc_msgSend)(NSUserDefaults.class,procSel);
+}
+extern void LCOrbitRequestNativeBeadHidden(BOOL hidden, NSString *guestBundle);
+// The host compares this against the bundle it reports for the foreground Guest
+// scene (multitask-geometry-v2 guestBundle), so both sides must name the app the
+// same way. LC overwrites the main bundle inside the Guest, which is that id.
+static NSString *FMGuestBundleIdentifier(void) {
+    NSString *bundle=NSBundle.mainBundle.bundleIdentifier;
+    return bundle.length?bundle:@"unknown";
+}
+static BOOL FMNativeBeadHiddenState(void) {
+    SEL sel=NSSelectorFromString(@"lcSharedDefaults");
+    if(![NSUserDefaults respondsToSelector:sel]) return NO;
+    NSUserDefaults *shared=((id(*)(id,SEL))objc_msgSend)(NSUserDefaults.class,sel);
+    return [shared boolForKey:@"LCNativeBeadHiddenV1"];
+}
+// ===== Guest gesture -> host bead (single source of truth) =====
+// The bead the user sees over a Guest is drawn by the LC host process (FM mounts its
+// overlay there, and the Guest's own surface is hosted inside the same window), while
+// the touch that should toggle it is dispatched in the Guest process. So the Guest
+// must not keep its own visibility state - two copies of "hidden" always disagree
+// (hiding from the main UI, entering an App, then having the Guest re-assert its
+// stale NO made the bead pop back). Instead the Guest posts a one-shot *toggle
+// request* identified by a nonce, and the host flips its own `orbHidden`.
+static NSString *const FMGuestToggleKey=@"LCFMBeadToggleNonce";
+static CFStringRef const FMGuestToggleDarwin=CFSTR("com.kdt.livecontainer.fmbead.toggle");
+static NSUserDefaults *FMSharedPrefs(void) {
+    SEL sel=NSSelectorFromString(@"lcSharedDefaults");
+    if(![NSUserDefaults respondsToSelector:sel]) return nil;
+    return ((id(*)(id,SEL))objc_msgSend)(NSUserDefaults.class,sel);
+}
+static void FMToggleHostBeadFromGuest(void) {
+    NSUserDefaults *shared=FMSharedPrefs();
+    NSString *nonce=NSUUID.UUID.UUIDString;
+    [shared setObject:nonce forKey:FMGuestToggleKey];
+    [shared synchronize];
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+        FMGuestToggleDarwin,NULL,NULL,true);
+    // No haptic here on purpose: the buzz is produced by the host only when it
+    // actually flipped the bead, so "it buzzed" finally means "it changed".
+    FMLog(@"visibility-gesture",[NSString stringWithFormat:@"guest-toggle-request nonce=%@ %@ via:%@",
+        [nonce substringToIndex:8],FMSceneSnapshot(),FMGestureLastTriggerSource()]);
+}
+// Host side. `trigger` names the wake-up path so a lost notification is visible.
+static NSString *FMAppliedGuestToggle=nil;
+static void FMApplyGuestBeadToggle(NSString *trigger) {
+    if(!FMHostUI()) return;
+    NSString *nonce=[FMSharedPrefs() stringForKey:FMGuestToggleKey];
+    if(!nonce.length) return;
+    if([nonce isEqualToString:FMAppliedGuestToggle?:@""]) return;
+    FMAppliedGuestToggle=nonce;
+    // Only toggleOrbHidden may change the state: it owns the guard chain (mounted
+    // overlay, settings page, menu mode) and writes orbHidden itself. Flipping the
+    // preference here as well would cancel the toggle out.
+    [[FMManager shared] toggleOrbHidden];
+    FMLog(@"guest-toggle-apply",[NSString stringWithFormat:@"now=%@ nonce=%@ from=%@ win=%@",
+        FMOrbHidden()?@"hidden":@"shown",[nonce substringToIndex:8],trigger,
+        [FMManager shared].window?NSStringFromClass([FMManager shared].window.class):@"nil"]);
+}
+static void FMGuestToggleChanged(CFNotificationCenterRef center,void *observer,CFStringRef name,
+                                 const void *object,CFDictionaryRef userInfo) {
+    (void)center;(void)observer;(void)name;(void)object;(void)userInfo;
+    dispatch_async(dispatch_get_main_queue(),^{ FMApplyGuestBeadToggle(@"notify"); });
+}
+static void FMToggleNativeBeadVisibility(void) {
+    FMToggleHostBeadFromGuest();
+}
+// Registered from the host bootstrap (not a constructor) because FMHostUI() is only
+// meaningful once LCBootstrap has run.
+static void FMInstallGuestBeadToggleListener(void) {
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),NULL,
+        FMGuestToggleChanged,FMGuestToggleDarwin,NULL,
+        CFNotificationSuspensionBehaviorDeliverImmediately);
+    // A notification posted while LC was suspended is not replayed, so also drain on
+    // foreground; losing one would silently eat the user's gesture.
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
+            FMApplyGuestBeadToggle(@"foreground");
+        }];
+    FMApplyGuestBeadToggle(@"startup");
+}
+// Anti-lockout. Without this the hide flag is only ever cleared by the gesture
+// engine itself, and we have measured Guests where multi-touch never arrived and
+// where the hold recognizer failed to reach Began - leaving the bead hidden with
+// no way back. The settings page carries the same control.
+static void FMSetNativeBeadHiddenFromSettings(BOOL hidden) {
+    LCOrbitRequestNativeBeadHidden(hidden,FMGuestBundleIdentifier());
+    FMLog(@"native-bead-switch",[NSString stringWithFormat:@"%@ bundle=%@",
+        hidden?@"hide":@"show",FMGuestBundleIdentifier()]);
+}
+void FMGuestNativeBeadBootstrap(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        // isLiveProcess only flips when LCRunGuestExtension runs, which happens
+        // after this dylib's constructors, so every hook re-checks at fire time.
+        // Re-asserting the intent is what the host needs after it rebuilds its
+        // dock surface (task switch, PiP, returning from the home screen).
+        NSTimeInterval delays[3]={1.2,2.6,4.5};
+        for(int i=0;i<3;i++)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delays[i]*NSEC_PER_SEC)),
+                dispatch_get_main_queue(),^{
+                    if(!FMGuestIsLiveProcess()) return;
+                    LCOrbitRequestNativeBeadHidden(FMNativeBeadHiddenState(),FMGuestBundleIdentifier());
+                });
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+            object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note){
+                if(!FMGuestIsLiveProcess()) return;
+                LCOrbitRequestNativeBeadHidden(FMNativeBeadHiddenState(),FMGuestBundleIdentifier());
+            }];
+    });
+}
 // Gesture entry used by FMVisibilityGesture.m (the proven LCQuickSwitcher
 // passive multi-touch state machine compiled in gesture-only mode).
+// The gesture engine must not equate "this touch went to the plugin overlay window"
+// with "this touch went to the bead": the overlay covers the whole screen, so that
+// assumption made every right-edge hold inside an App unreachable (the band is always
+// inside the overlay). Only the bead itself is reserved for "long-press = settings".
+BOOL FMPointHitsBead(CGPoint screenPoint) {
+    FMManager *m=[FMManager shared];
+    UIView *orb=m.orb;
+    UIWindow *win=m.window;
+    if(!orb || !win) return NO;
+    CGPoint local=[win convertPoint:screenPoint fromCoordinateSpace:UIScreen.mainScreen.coordinateSpace];
+    // Exactly the bead's own frame, not an enlarged zone: the bead parks on the
+    // right edge, and a padded exclusion made the whole hold band unreachable
+    // (observed aborts at x=378 and x=381 on a 390pt screen).
+    CGRect bead=[orb convertRect:orb.bounds toView:win];
+    return CGRectContainsPoint(bead,local);
+}
 void FMTriggerVisibilityToggle(void) {
+    BOOL live=FMGuestIsLiveProcess();
+    FMGestureDiagRoute([NSString stringWithFormat:@"entry live=%d orbWindow=%@ via:%@",
+        live,[FMManager shared].window?NSStringFromClass([FMManager shared].window.class):@"nil",
+        FMGestureLastTriggerSource()]);
+    if(live) { FMToggleNativeBeadVisibility(); return; }
     [[FMManager shared] toggleOrbHidden];
 }

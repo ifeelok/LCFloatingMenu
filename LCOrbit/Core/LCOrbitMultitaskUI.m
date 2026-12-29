@@ -7,8 +7,18 @@
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <string.h>
 #import <math.h>
+
+// Cross-process visibility toggle. A LiveProcess Guest is a separate process and
+// the native LC dock is drawn by the HOST (LiveContainerSwiftUI's
+// MultitaskDockManager is never loaded inside the appex), so the Guest can only
+// request a change: it writes this state into the App Group defaults and pokes
+// the host over a Darwin notification; the host owns the actual suppression.
+static NSString *const FMNativeBeadHiddenKey = @"LCNativeBeadHiddenV1";
+static NSString *const FMNativeBeadBundleKey = @"LCNativeBeadHiddenBundle";
+static CFStringRef const FMNativeBeadDarwinName = CFSTR("com.kdt.livecontainer.nativebead.visibility");
 
 BOOL OrbitMethodMatches(Class cls, NSString *name, const char *result, NSArray<NSString *> *arguments) {
     Method method=cls?class_getInstanceMethod(cls,NSSelectorFromString(name)):NULL;
@@ -869,8 +879,43 @@ static void Initialized(UIViewController *window,SEL selector,id scene,NSError *
 // Native LC Swift calls showDock() directly from its own task registration.
 // Those calls can bypass ObjC IMP replacement, and dispatch later. We only
 // suppress the actual SwiftUI dock view, never the task manager or scene host.
+static NSUserDefaults *FMSharedBeadDefaults(void) {
+    SEL sel = NSSelectorFromString(@"lcSharedDefaults");
+    if (![NSUserDefaults respondsToSelector:sel]) return nil;
+    return ((id(*)(id, SEL))objc_msgSend)(NSUserDefaults.class, sel);
+}
+// The Guest that owns the screen right now, from the host's point of view.
+static NSString *FMForegroundGuestBundle(void) {
+    id window = [LCOrbitMultitask activeWindow];
+    if (!window) return nil;
+    return [(id)SceneController(window) bundleId];
+}
+// The request is scoped to one Guest bundle. Without the scope, hiding the bead
+// inside an App kept suppressing LC's dock after returning to the main UI.
+static BOOL FMNativeBeadScopeMatchesForeground(void) {
+    NSUserDefaults *shared = FMSharedBeadDefaults();
+    if(!shared) return NO;
+    NSString *requested = [shared stringForKey:FMNativeBeadBundleKey];
+    NSString *front = FMForegroundGuestBundle();
+    return requested.length > 0 && front.length > 0 && [requested isEqualToString:front];
+}
+static BOOL FMNativeBeadHiddenState(void) {
+    NSUserDefaults *shared = FMSharedBeadDefaults();
+    return [shared boolForKey:FMNativeBeadHiddenKey];
+}
+// Menu ownership: unchanged semantics. FM's own bead replaces LC's dock only
+// while LC is actually presenting the fullscreen microbead menu.
 static BOOL BeadMenu(void) {
     return Fullscreen() && ![LCOrbitMultitask usesSystemMenu];
+}
+// Dock suppression is a separate question from menu ownership. FM does not mount
+// its own bead inside a LiveProcess Guest, so for that Guest the user's stored
+// choice must decide BOTH directions. Falling back to BeadMenu() while a Guest is
+// fullscreen keeps it permanently YES, which is why hide and show both suppressed
+// the dock and the bead could never be woken up.
+static BOOL NativeDockShouldHide(void) {
+    if (FMNativeBeadScopeMatchesForeground()) return FMNativeBeadHiddenState();
+    return BeadMenu();
 }
 static BOOL OrbitDockShouldSuppress(BOOL bead,NSString *name,BOOL rootView) {
     if(!bead || rootView || ![name isKindOfClass:NSString.class]) return NO;
@@ -893,8 +938,12 @@ static void ApplyDockSurfaceVisibility(UIView *view,BOOL suppress) {
         objc_setAssociatedObject(view,&DockVisibilityKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 }
-static void SyncNativeDockSurface(void) {
-    if(![LCOrbitHost isHostUI] || !DockClass) return;
+// Returns a short human-readable outcome so callers can log the truth: applying
+// a decision to a nil surface is NOT a hide, and reporting the preference value
+// instead of the applied result made earlier logs claim success while nothing
+// on screen changed.
+static NSString *SyncNativeDockSurface(void) {
+    if(![LCOrbitHost isHostUI]) return @"not-host";
     if(!NativeDockSurface || !NativeDockSurface.superview) {
         NativeDockSurface=nil;
         for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -910,14 +959,87 @@ static void SyncNativeDockSurface(void) {
             if(NativeDockSurface) break;
         }
     }
-    ApplyDockSurfaceVisibility(NativeDockSurface,BeadMenu());
+    BOOL hide=NativeDockShouldHide();
+    ApplyDockSurfaceVisibility(NativeDockSurface,hide);
+    return [NSString stringWithFormat:@"%@ surface=%@ menu=%@ guest=%@",
+        hide?@"hide":@"show",NativeDockSurface?@"found":@"none",
+        BeadMenu()?@"fm":@"lc",FMForegroundGuestBundle()?:@"none"];
+}
+// Shared dedupe for every sync reporter, with the trigger named: the Darwin
+// observer previously logged unconditionally, so a periodic re-add of the dock
+// view produced a dozen identical lines and hid whether anything actually changed.
+static void FMLogNativeBeadSync(NSString *outcome, NSString *trigger) {
+    // Deduplicate on the outcome only: the same decision reaching us through the
+    // subview hook and through the Darwin notification is one fact.
+    static NSString *lastOutcome=nil;
+    if([outcome isEqualToString:lastOutcome]) return;
+    lastOutcome=[outcome copy];
+    (void)trigger;
+    [LCOrbitLog appendEvent:@"native-bead-sync"
+                    details:[NSString stringWithFormat:@"%@ from=%@",outcome,trigger]
+                       kind:@"runtime"];
+}
+static void FMNativeBeadVisibilityChanged(CFNotificationCenterRef center, void *observer,
+                                          CFStringRef name, const void *object,
+                                          CFDictionaryRef userInfo) {
+    (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSString *outcome=SyncNativeDockSurface();
+        if([outcome isEqualToString:@"not-host"]) return;
+        FMLogNativeBeadSync(outcome,@"notify");
+    });
+}
+// Called by the Guest-side gesture engine (same dylib, other process) and by the
+// settings switch. Owns the key names so they cannot drift between files.
+// A caller that does not know the Guest bundle (the host's own settings page)
+// passes nil and the host resolves the foreground Guest itself, so the switch can
+// both hide and restore without guessing identifiers across processes.
+void LCOrbitRequestNativeBeadHidden(BOOL hidden, NSString *guestBundle) {
+    NSUserDefaults *shared=FMSharedBeadDefaults();
+    if(!shared) return;
+    NSString *bundle=guestBundle;
+    if(!bundle.length || [bundle isEqualToString:@"unknown"] ||
+       [bundle isEqualToString:NSBundle.mainBundle.bundleIdentifier]) {
+        NSString *front=FMForegroundGuestBundle();
+        if(front.length) bundle=front;
+    }
+    [shared setBool:hidden forKey:FMNativeBeadHiddenKey];
+    // The bundle scope is kept for BOTH directions: it is what marks this Guest as
+    // user-managed, so restoring the bead has to reach the host too.
+    if(bundle.length) [shared setObject:bundle forKey:FMNativeBeadBundleKey];
+    else [shared removeObjectForKey:FMNativeBeadBundleKey];
+    [shared synchronize];
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+        FMNativeBeadDarwinName,NULL,NULL,true);
+}
+// Installed from a constructor so the host reacts to Guest visibility gestures
+// even when fullscreen multitask hooks have not been installed yet.
+__attribute__((constructor))
+static void FMInstallNativeBeadPreferenceListener(void) {
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+                                    FMNativeBeadVisibilityChanged, FMNativeBeadDarwinName, NULL,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
 }
 static void WindowDidAddSubview(UIWindow *window,SEL selector,UIView *subview) {
     ((void(*)(id,SEL,id))OriginalWindowDidAddSubview)(window,selector,subview);
-    if([LCOrbitHost isHostUI] && IsNativeDockSurface(subview,window)) {
-        NativeDockSurface=subview;
-        SyncNativeDockSurface();
-        [LCOrbitLog appendEvent:@"native-dock-attached" details:@{@"microbead":@(BeadMenu())} kind:@"runtime"];
+    if([LCOrbitHost isHostUI]) {
+        BOOL matched=IsNativeDockSurface(subview,window);
+        if(matched) NativeDockSurface=subview;
+        // Report the applied outcome, and only when it changes: the ownership flag
+        // alone made `microbead:true` look like a successful hide even when no dock
+        // surface had ever been located, while logging every subview add would bury
+        // the one line that matters.
+        NSString *outcome=SyncNativeDockSurface();
+        if(matched) {
+            [LCOrbitLog appendEvent:@"native-dock-attached"
+                             details:[NSString stringWithFormat:@"view=%@ sync=%@",
+                                      NSStringFromClass(subview.class),outcome]
+                                kind:@"runtime"];
+        }
+        // Logging the ownership flag alone made `microbead:true` read as a successful
+        // hide even when no dock surface had ever been located, and logging every
+        // subview add would bury the lines that matter.
+        FMLogNativeBeadSync(outcome,@"subview");
     }
 }
 static void ShowDock(id dock,SEL selector) {

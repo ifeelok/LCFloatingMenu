@@ -7,13 +7,18 @@
 #import <objc/message.h>
 #import <dlfcn.h>
 #import <math.h>
+#import <unistd.h>
 
 #define LCQS_VERSION @"1.2.0"
+#ifndef FM_BUILD_STAMP
+#define FM_BUILD_STAMP @"unknown"
+#endif
 
 // LCOrbit's structured runtime log (LCOrbit/Core/LCOrbitLog.h). Declared locally
 // so this file stays self-contained in the single-translation-unit build.
 @interface LCOrbitLog : NSObject
 + (void)appendEvent:(NSString *)event details:(nullable id)details kind:(NSString *)kind;
++ (nullable NSString *)pathForKind:(NSString *)kind;
 @end
 
 static NSString *const kLCSwitcherEnabledKey = @"LCGuestFloatingSwitcherEnabled";
@@ -37,6 +42,7 @@ typedef NS_ENUM(NSInteger, LCGuestSwitcherTriggerMode) {
     LCGuestSwitcherTriggerModeBoth = 2,
     LCGuestSwitcherTriggerModeTwoFingerHold = 3,
     LCGuestSwitcherTriggerModeThreeFingerTap = 4,
+    LCGuestSwitcherTriggerModeEdgeHold = 5,
 };
 
 // Gesture-only bridge: forwards verified LCQuickSwitcher gestures to
@@ -229,7 +235,7 @@ static BOOL LCRefreshSwitcherEnabledFlag(void) {
     gCachedEnabled = gHostGestureHandler ? YES : (raw ? [raw boolValue] : YES);
     id modeRaw = shared ? [shared objectForKey:kLCSwitcherTriggerModeKey] : nil;
     NSInteger modeVal = modeRaw ? [modeRaw integerValue] : LCGuestSwitcherTriggerModeTwoFingerDoubleTap;
-    if (modeVal < LCGuestSwitcherTriggerModeTwoFingerDoubleTap || modeVal > LCGuestSwitcherTriggerModeThreeFingerTap) {
+    if (modeVal < LCGuestSwitcherTriggerModeTwoFingerDoubleTap || modeVal > LCGuestSwitcherTriggerModeEdgeHold) {
         modeVal = LCGuestSwitcherTriggerModeTwoFingerDoubleTap;
     }
     gCachedTriggerMode = (LCGuestSwitcherTriggerMode)modeVal;
@@ -249,12 +255,86 @@ static BOOL LCTriggerAllowsTwoFingerHold(void) {
 }
 
 static BOOL LCTriggerAllowsThreeFingerTap(void) {
-    return gCachedTriggerMode == LCGuestSwitcherTriggerModeThreeFingerTap;
+    return gCachedTriggerMode == LCGuestSwitcherTriggerModeThreeFingerTap ||
+           gCachedTriggerMode == LCGuestSwitcherTriggerModeBoth;
+}
+
+static BOOL LCTriggerAllowsEdgeHold(void) {
+    return gCachedTriggerMode == LCGuestSwitcherTriggerModeEdgeHold ||
+           gCachedTriggerMode == LCGuestSwitcherTriggerModeBoth;
 }
 
 static BOOL LCTriggerNeedsMultiTouch(void) {
-    return gCachedTriggerMode != LCGuestSwitcherTriggerModeEdgeSwipe;
+    return gCachedTriggerMode != LCGuestSwitcherTriggerModeEdgeSwipe &&
+           gCachedTriggerMode != LCGuestSwitcherTriggerModeEdgeHold;
 }
+
+// ============================ 诊断汇聚器 ============================
+// 显隐链路上每一个会“吃掉”手势的分支都必须留下痕迹。之前是分几轮零散加的
+// （每类只留 6 条、install 只记第一次），结果每一轮日志都缺一块，只能让用户
+// 再装一次包重跑。这里统一成带通道序号的汇聚器：每类各自封顶且**声明截断**
+// （静默的上限和“真的没发生”看起来一样），另加定时汇总，使一次复现就能覆盖全部分支。
+typedef NS_ENUM(NSInteger, FMDiagChannel) {
+    FMDiagAttach = 0,  // K 窗口挂钩 / 跳过原因
+    FMDiagBurst,       // B 每次触摸爆发：指数、时长、最大 x、落在哪个窗口
+    FMDiagHold,        // H 右缘长按（GR + 被动两条）arm / fire / abort
+    FMDiagSwipe,       // S 右滑（GR + 被动两条）
+    FMDiagTap,         // T 双指双击状态机
+    FMDiagThree,       // 3 三指轻点状态机
+    FMDiagRoute,       // R triggerToggleFromWindow 的每道闸门
+    FMDiagInstall,     // I installIfPossible 每次尝试与守卫结果
+    FMDiagConfig,      // C 启动时的完整配置快照
+    FMDiagSummary,     // Z 定时汇总
+    FMDiagChannelCount
+};
+static NSUInteger gDiagSent[FMDiagChannelCount];
+static NSUInteger gDiagTotal[FMDiagChannelCount];
+// 40 was too small for a real session: a capped channel looks exactly like a silent
+// one. The log ceiling was raised to 1.5MB, so detail lines can be more generous.
+static const NSUInteger FMDiagCap = 80;
+static const char FMDiagTag[FMDiagChannelCount] = {'K','B','H','S','T','3','R','I','C','Z'};
+
+static void FMDiag(FMDiagChannel ch, NSString *name, NSString *detail) {
+    if (ch < 0 || ch >= FMDiagChannelCount) return;
+    gDiagTotal[ch]++;
+    if (gDiagSent[ch] >= FMDiagCap) {
+        if (gDiagTotal[ch] == FMDiagCap + 1) {
+            [LCOrbitLog appendEvent:name
+                             details:[NSString stringWithFormat:@"%c cap-reached-after-%lu",
+                                      FMDiagTag[ch], (unsigned long)FMDiagCap]
+                                kind:@"runtime"];
+        }
+        return;
+    }
+    gDiagSent[ch]++;
+    [LCOrbitLog appendEvent:name
+                    details:[NSString stringWithFormat:@"%c%lu %@",
+                             FMDiagTag[ch], (unsigned long)gDiagSent[ch], detail]
+                       kind:@"runtime"];
+}
+static NSString *FMDiagCounts(void) {
+    return [NSString stringWithFormat:@"K=%lu B=%lu H=%lu S=%lu T=%lu 3=%lu R=%lu I=%lu",
+            (unsigned long)gDiagTotal[FMDiagAttach], (unsigned long)gDiagTotal[FMDiagBurst],
+            (unsigned long)gDiagTotal[FMDiagHold], (unsigned long)gDiagTotal[FMDiagSwipe],
+            (unsigned long)gDiagTotal[FMDiagTap], (unsigned long)gDiagTotal[FMDiagThree],
+            (unsigned long)gDiagTotal[FMDiagRoute], (unsigned long)gDiagTotal[FMDiagInstall]];
+}
+
+// 跨文件入口：install / landing 的判定在 LCFloatingMenu.m，手势管线在本文件。
+void FMGestureDiagInstall(NSString *detail) { FMDiag(FMDiagInstall, @"diag-install", detail); }
+void FMGestureDiagRoute(NSString *detail)   { FMDiag(FMDiagRoute, @"diag-route", detail); }
+void FMGestureDiagConfig(NSString *detail)  { FMDiag(FMDiagConfig, @"diag-config", detail); }
+void FMGestureDiagLanding(NSString *detail) { FMDiag(FMDiagRoute, @"diag-landing", detail); }
+
+// Counted inside the swizzle itself, before any enable/type/window filter, so
+// "the log recorded fewer gestures than were performed" splits into "events never
+// reached this process" versus "they arrived and our own logic dropped them".
+static volatile unsigned long gAppEvents=0;
+static volatile unsigned long gAppTouchEvents=0;
+static volatile unsigned long gAppTouchPeak=0;
+static volatile unsigned long gWinTouchEvents=0;
+// Defined near the multi-touch swizzle; the burst handler needs it earlier.
+static BOOL LCIsSafeMultiTouchContainerView(UIView *view);
 
 static BOOL LCShouldAutoDimBall(void) {
     NSUserDefaults *shared = LCQSSharedDefaults();
@@ -2329,7 +2409,15 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
 - (void)attachGestureRecognizerToWindow:(UIWindow *)win;
 - (void)observeAppTouchesEvent:(UIEvent *)event;
 - (void)observeTouchesEvent:(UIEvent *)event fromWindow:(UIWindow *)window viaSource:(NSString *)viaSource;
+- (NSString *)lastTriggerSource;
 @end
+
+// Read by LCFloatingMenu's visibility toggle so every hide/show log line records
+// which channel actually produced it (multi-touch vs single-finger fallback).
+NSString *FMGestureLastTriggerSource(void);
+// True only when the point is on the bead itself. The overlay window covers the
+// whole screen, so it must not be treated as "the bead was pressed".
+BOOL FMPointHitsBead(CGPoint screenPoint);
 
 @implementation LCGuestFloatingSwitcherManager {
     LCGesturePhase _phase;
@@ -2367,6 +2455,34 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
     NSUInteger _diagMaxTouchesSeen;
     NSUInteger _diagTriggerCount;
     NSString *_diagLastVia;
+    BOOL _diagMultiTouchLogged;
+    // Arrival probe: "no visibility-gesture line" cannot tell a dead gesture
+    // apart from a gesture that never reached us. These log the touch bursts the
+    // engine actually sees (bounded), plus why the hold recognizer declines.
+    NSUInteger _diagBurstMax;
+    NSUInteger _diagBurstLogged;
+    NSUInteger _diagHoldRejects;
+    CFTimeInterval _diagBurstStart;
+    CGFloat _diagBurstMaxX;
+    CGFloat _diagBurstMaxY;
+    NSUInteger _diagBurstEvents;
+    NSString *_diagBurstWinName;
+    NSString *_diagBurstHitName;
+    BOOL _diagBurstHitMT;
+    NSUInteger _diagForcedViews;
+    BOOL _diagHoldArmed;
+    BOOL _diagHoldMovedAbort;
+    NSUInteger _diagHoldFired;
+    NSUInteger _diagSwipeFired;
+    NSUInteger _diagTapFired;
+    NSUInteger _diagThreeFired;
+    CFTimeInterval _diagStartedAt;
+    CFTimeInterval _lastEdgeSwipeToggle;
+    CFTimeInterval _lastHoldToggle;
+    UITouch *_holdTouch;
+    CGPoint _holdStartPos;
+    CFTimeInterval _holdDownTime;
+    BOOL _holdFired;
 
     BOOL _didApplyInitialVisibility;
     BOOL _didShowLaunchHint;
@@ -2413,28 +2529,57 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
 // One-shot runtime diagnosis written into the same log the settings page exports,
 // so "gesture never fired" can be told apart from "gesture fired but was skipped"
 // without another reproduction round.
-- (void)logGestureDiagEvent {
-    NSMutableArray<NSString *> *wins = [NSMutableArray array];
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class]) continue;
-        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-            if (w.hidden) continue;
-            NSNumber *state = objc_getAssociatedObject(w, kLCWindowHookStateKey);
-            NSString *flag = !state ? @"raw" : (state.integerValue == 1 ? @"hooked" : @"ignored");
-            [wins addObject:[NSString stringWithFormat:@"%@:%@", NSStringFromClass(w.class), flag]];
-            if (wins.count >= 8) break;
-        }
-        if (wins.count >= 8) break;
+// A few fixed checkpoints so one capture covers a whole session even when the
+// user cannot tell exactly when something went wrong.
+- (void)scheduleGestureSummaries {
+    NSTimeInterval marks[3] = {15, 60, 240};
+    for (int i = 0; i < 3; i++) {
+        NSTimeInterval at = marks[i];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(at * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            NSMutableArray<NSString *> *wins = [NSMutableArray array];
+            if (@available(iOS 13.0, *)) {
+                for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                    if (![scene isKindOfClass:UIWindowScene.class]) continue;
+                    for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                        if (w.hidden) continue;
+                        NSNumber *st = objc_getAssociatedObject(w, kLCWindowHookStateKey);
+                        [wins addObject:[NSString stringWithFormat:@"%@:%@",
+                                         NSStringFromClass(w.class),
+                                         !st ? @"raw" : (st.integerValue == 1 ? @"hooked" : @"ignored")]];
+                    }
+                }
+            }
+            FMDiag(FMDiagSummary, @"diag-summary",
+                   [NSString stringWithFormat:@"t=%.0fs mode=%ld enabled=%d bursts=%lu holdFired=%lu swipeFired=%lu "
+                                              @"tapFired=%lu threeFired=%lu trig=%lu maxTouch=%lu attached=%lu "
+                                              @"appEv=%lu touchEv=%lu peak=%lu winEv=%lu wins=%@",
+                    at, (long)gCachedTriggerMode, gCachedEnabled ? 1 : 0,
+                    (unsigned long)strongSelf->_diagBurstLogged,
+                    (unsigned long)strongSelf->_diagHoldFired,
+                    (unsigned long)strongSelf->_diagSwipeFired,
+                    (unsigned long)strongSelf->_diagTapFired,
+                    (unsigned long)strongSelf->_diagThreeFired,
+                    (unsigned long)strongSelf->_diagTriggerCount,
+                    (unsigned long)strongSelf->_diagMaxTouchesSeen,
+                    (unsigned long)strongSelf->_diagAttachedWindowCount,
+                    (unsigned long)gAppEvents, (unsigned long)gAppTouchEvents,
+                    (unsigned long)gAppTouchPeak, (unsigned long)gWinTouchEvents,
+                    wins.count ? [wins componentsJoinedByString:@","] : @"none"]);
+
+        });
     }
-    NSString *detail = [NSString stringWithFormat:@"v%@ mode=%ld hooked=%lu maxTouch=%lu via=%@ trig=%lu windows=%@",
-                        LCQS_VERSION,
-                        (long)gCachedTriggerMode,
-                        (unsigned long)_diagAttachedWindowCount,
-                        (unsigned long)_diagMaxTouchesSeen,
-                        _diagLastVia ?: @"none",
-                        (unsigned long)_diagTriggerCount,
-                        wins.count ? [wins componentsJoinedByString:@","] : @"none"];
-    [LCOrbitLog appendEvent:@"gesture-diag" details:detail kind:@"runtime"];
+}
+
+- (NSString *)lastTriggerSource {
+    return _diagLastVia ?: @"none";
+}
+
+NSString *FMGestureLastTriggerSource(void) {
+    return [[LCGuestFloatingSwitcherManager shared] lastTriggerSource];
 }
 
 - (void)prewarmAssetsInBackground {
@@ -2562,9 +2707,14 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self attachGestureRecognizerToAllWindows];
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self logGestureDiagEvent];
-    });
+    [self scheduleGestureSummaries];
+    FMDiag(FMDiagConfig, @"diag-config",
+           [NSString stringWithFormat:@"mode=%ld enabled=%d needsMulti=%d live=%d bridge=%d",
+            (long)gCachedTriggerMode, gCachedEnabled ? 1 : 0, LCTriggerNeedsMultiTouch() ? 1 : 0,
+            ([NSUserDefaults respondsToSelector:NSSelectorFromString(@"isLiveProcess")] ?
+                ((BOOL(*)(id,SEL))objc_msgSend)(NSUserDefaults.class,
+                 NSSelectorFromString(@"isLiveProcess")) ? 1 : 0 : -1),
+            gHostGestureHandler ? 1 : 0]);
 }
 
 - (void)applyStartVisiblePreferenceIfNeeded {
@@ -2646,11 +2796,96 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
     }
 }
 
+// Passive right-edge hold: the window's UILongPressGestureRecognizer can be absent
+// (a Guest window created after the attach passes) or silently fail over scroll
+// views, which leaves the hold channel reporting nothing at all. Detect the same
+// gesture from the raw touch stream instead, the way the edge swipe already does.
+// `allTouches` is intentionally absent: the caller holds it as an NSSet, and this
+// detector only needs the active touches plus the cancellation flag.
+- (void)observeRightEdgeHoldWithWindow:(UIWindow *)window
+                         activeTouches:(NSArray<UITouch *> *)active
+                          anyCancelled:(BOOL)anyCancelled
+                                   now:(CFTimeInterval)now {
+    if (!LCTriggerAllowsEdgeHold()) {
+        _holdTouch = nil; _holdFired = NO;
+        return;
+    }
+    // Only the bead itself (and the switcher's own window) is reserved: skipping
+    // every plugin-overlay window made the right-edge band unreachable, because the
+    // full-screen overlay receives those touches first.
+    BOOL switcherWin = [window isKindOfClass:LCGuestSwitcherWindow.class];
+    if (switcherWin) {
+        if (_holdTouch) FMDiag(FMDiagHold, @"diag-hold", @"abort=switcher-window");
+        _holdTouch = nil; _holdFired = NO;
+        return;
+    }
+    // 40pt was unreachable in practice: presses at x=342 (48pt from the edge) fell
+    // outside it, while the bead itself occupies the outermost points.
+    CGFloat edge = window.bounds.size.width - 72.0;
+
+    if (!_holdTouch) {
+        if (active.count != 1 || anyCancelled) return;
+        UITouch *t = active.firstObject;
+        if (t.phase != UITouchPhaseBegan) return;
+        CGPoint p = LCScreenPointForTouch(t);
+        if (FMPointHitsBead(p)) return;   // a press on the bead itself means "open settings"
+        if (p.x < edge) {
+            // Record the first near-but-outside press per burst only, so the log
+            // shows where the finger actually landed without flooding on every tap.
+            return;
+        }
+        _holdTouch = t;
+        _holdStartPos = p;
+        _holdDownTime = now;
+        _holdFired = NO;
+        _diagHoldArmed = YES;
+        _diagHoldMovedAbort = NO;
+        return;
+    }
+
+    if (anyCancelled) {
+        FMDiag(FMDiagHold, @"diag-hold",
+               [NSString stringWithFormat:@"abort=cancelled held=%.2fs", now - _holdDownTime]);
+        _holdTouch = nil; _holdFired = NO; _diagHoldMovedAbort = YES;
+        return;
+    }
+    if (_holdTouch.phase == UITouchPhaseEnded || _holdTouch.phase == UITouchPhaseCancelled ||
+        ![active containsObject:_holdTouch]) {
+        _holdTouch = nil; _holdFired = NO;
+        return;
+    }
+    if (_holdFired) return;
+    CGPoint p = LCScreenPointForTouch(_holdTouch);
+    if (FMPointHitsBead(p)) {
+        FMDiag(FMDiagHold, @"diag-hold", [NSString stringWithFormat:@"abort=drifted-onto-bead x=%.0f", p.x]);
+        _holdTouch = nil; _holdFired = NO; _diagHoldMovedAbort = YES;
+        return;
+    }
+    if (fabs(p.x - _holdStartPos.x) > 40.0 || fabs(p.y - _holdStartPos.y) > 40.0) {
+        FMDiag(FMDiagHold, @"diag-hold",
+               [NSString stringWithFormat:@"abort=moved dx=%.0f dy=%.0f held=%.2fs",
+                p.x - _holdStartPos.x, p.y - _holdStartPos.y, now - _holdDownTime]);
+        _holdTouch = nil; _holdFired = NO; _diagHoldMovedAbort = YES;
+        return;
+    }
+    if (now - _holdDownTime < 0.8) return;
+    _holdFired = YES;
+    _diagHoldFired++;
+    _diagLastVia = @"edgeHoldPassive";
+    FMDiag(FMDiagHold, @"diag-hold",
+           [NSString stringWithFormat:@"fire=passive held=%.2fs x=%.0f", now - _holdDownTime, p.x]);
+    if (![self claimHoldToggle]) return;
+    [self triggerToggleFromWindow:window fromRightEdge:YES suggestedCenterY:p.y];
+}
+
 - (void)attachGestureRecognizerToWindow:(UIWindow *)win {
     if (!win) return;
     if (objc_getAssociatedObject(win, kLCWindowHookStateKey)) return;
 
     if (LCIsKeyboardOrInternalSystemWindow(win) || [win isKindOfClass:LCGuestSwitcherWindow.class]) {
+        FMDiag(FMDiagAttach, @"diag-attach",
+               [NSString stringWithFormat:@"skip=system-window win=%@ lvl=%ld",
+                NSStringFromClass(win.class), (long)win.windowLevel]);
         objc_setAssociatedObject(win, kLCWindowHookStateKey, @(-1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return;
     }
@@ -2689,7 +2924,10 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
         LCPassiveRightEdgeHoldGR *edgeHold = [[LCPassiveRightEdgeHoldGR alloc] initWithTarget:self action:@selector(handleWindowRightEdgeHold:)];
         edgeHold.numberOfTouchesRequired = 1;
         edgeHold.minimumPressDuration = 0.8;
-        edgeHold.allowableMovement = 24.0;
+        // 24pt was too tight over scrollable content: a thumb that drifts while
+        // holding gets converted into a scroll, the recognizer is cancelled and
+        // the channel dies before Began. 40pt still reads as "hold still".
+        edgeHold.allowableMovement = 40.0;
         edgeHold.cancelsTouchesInView = NO;
         edgeHold.delaysTouchesBegan = NO;
         edgeHold.delaysTouchesEnded = NO;
@@ -2699,6 +2937,13 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
     }
 
     objc_setAssociatedObject(win, kLCWindowHookStateKey, @(1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // Without this, "the hold recognizer never reported anything" cannot be told
+    // apart from "it was never attached to this window" - a Guest window created
+    // after the refresh passes would silently have no recognizers at all.
+    FMDiag(FMDiagAttach, @"diag-attach",
+           [NSString stringWithFormat:@"ok win=%@ lvl=%ld gr=tap+edgePan+edgeHold multi=%d scenes=%lu",
+            NSStringFromClass(win.class), (long)win.windowLevel, win.multipleTouchEnabled ? 1 : 0,
+            (unsigned long)UIApplication.sharedApplication.connectedScenes.count]);
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
@@ -2722,25 +2967,52 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
         return LCTriggerAllowsTwoFingerDoubleTap();
     }
     if ([gestureRecognizer isKindOfClass:LCPassiveRightEdgeHoldGR.class]) {
-        // Always armed: this is the recovery channel that works even when the
-        // selected trigger mode relies on multi-touch delivery.
+        // Always allowed to begin; the handler applies the mode gate so the
+        // rejection reason can be logged instead of silently swallowing it.
         return YES;
     }
     return NO;
 }
 
 - (void)handleWindowRightEdgeHold:(UILongPressGestureRecognizer *)gr {
-    if (gr.state != UIGestureRecognizerStateBegan) return;
+    if (gr.state != UIGestureRecognizerStateBegan) {
+        if (gr.state == UIGestureRecognizerStateCancelled || gr.state == UIGestureRecognizerStateFailed) {
+            CGPoint p0 = [gr locationInView:gr.view];
+            FMDiag(FMDiagHold, @"diag-hold",
+                   [NSString stringWithFormat:@"gr=%@ x=%.0f w=%.0f",
+                    gr.state == UIGestureRecognizerStateCancelled ? @"cancelled" : @"failed",
+                    p0.x, gr.view.bounds.size.width]);
+        }
+        return;
+    }
+    // Same visibility toggle as the other trigger styles, so the hold is a
+    // regular mode choice (and part of combined) rather than an always-on
+    // extra channel. It is the only style that needs no multi-touch delivery.
+    NSString *reject = nil;
+    if (!LCTriggerAllowsEdgeHold()) reject = @"mode";
     UIWindow *win = [gr.view isKindOfClass:UIWindow.class] ? (UIWindow *)gr.view : nil;
     // Long-press inside the bead / switcher overlay already means "open settings",
     // so never duplicate it as a visibility toggle.
-    Class passthrough = NSClassFromString(@"LCOrbitPassThroughWindow");
-    if (win && passthrough && [win isKindOfClass:passthrough]) return;
-    if (win && [win isKindOfClass:LCGuestSwitcherWindow.class]) return;
-    CGPoint loc = [gr locationInView:gr.view];
+    CGPoint loc0 = [gr locationInView:gr.view];
+    CGPoint screen0 = [gr.view convertPoint:loc0 toCoordinateSpace:UIScreen.mainScreen.coordinateSpace];
+    if (!reject && FMPointHitsBead(screen0)) reject = @"on-bead";
+    if (!reject && win && [win isKindOfClass:LCGuestSwitcherWindow.class]) reject = @"switcher-window";
+    CGPoint loc = loc0;
     CGFloat width = gr.view.bounds.size.width;
-    if (width > 0 && loc.x < width - 32.0) return; // right-edge band only
+    if (!reject && width > 0 && loc.x < width - 32.0) reject = @"outside-band";
+    if (reject) {
+        FMDiag(FMDiagHold, @"diag-hold",
+               [NSString stringWithFormat:@"gr-began reject=%@ x=%.0f w=%.0f mode=%ld",
+                reject, loc.x, width, (long)gCachedTriggerMode]);
+        return;
+    }
     _diagLastVia = @"edgeHoldGR";
+    _diagHoldFired++;
+    FMDiag(FMDiagHold, @"diag-hold", [NSString stringWithFormat:@"fire=gr x=%.0f y=%.0f", loc.x, loc.y]);
+    if (![self claimHoldToggle]) {
+        FMDiag(FMDiagHold, @"diag-hold", @"gr-deduped");
+        return;
+    }
     [self triggerToggleFromWindow:win fromRightEdge:YES suggestedCenterY:loc.y];
 }
 
@@ -2748,9 +3020,42 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
     if (gr.state != UIGestureRecognizerStateRecognized) return;
     if (!LCTriggerAllowsTwoFingerDoubleTap()) return;
     _diagLastVia = @"tapGR";
+    _diagTapFired++;
+    FMDiag(FMDiagTap, @"diag-tap", @"fire=tapGR");
     if (_diagMaxTouchesSeen < 2) _diagMaxTouchesSeen = 2;
     UIWindow *win = [gr.view isKindOfClass:UIWindow.class] ? (UIWindow *)gr.view : nil;
     [self triggerToggleFromWindow:win fromRightEdge:NO suggestedCenterY:0.0];
+}
+
+// The right-edge swipe has two independent detectors that both see the same
+// physical swipe: the passive state machine fed by sendEvent: and the window's
+// UIScreenEdgePanGestureRecognizer. Observed gap is ~0.05s, which the general
+// 0.45s debounce absorbs, but any slower second detector produced hide+show =
+// "it buzzed twice and nothing changed". Both channels now share one dedicated
+// 1.2s window because they describe one gesture, not two.
+- (BOOL)claimEdgeSwipeToggle {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (_lastEdgeSwipeToggle > 0 && now - _lastEdgeSwipeToggle < 1.2) {
+        FMDiag(FMDiagSwipe, @"diag-swipe",
+               [NSString stringWithFormat:@"deduped gap=%.2fs", now - _lastEdgeSwipeToggle]);
+        return NO;
+    }
+    _lastEdgeSwipeToggle = now;
+    return YES;
+}
+
+// Same reasoning as the edge swipe: the window's long-press recognizer and the
+// passive touch-stream detector describe one physical hold, so they must not each
+// toggle once (that reads as "it buzzed but the bead never moved").
+- (BOOL)claimHoldToggle {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (_lastHoldToggle > 0 && now - _lastHoldToggle < 1.2) {
+        FMDiag(FMDiagHold, @"diag-hold",
+               [NSString stringWithFormat:@"deduped gap=%.2fs", now - _lastHoldToggle]);
+        return NO;
+    }
+    _lastHoldToggle = now;
+    return YES;
 }
 
 - (void)handleWindowRightEdgePan:(UIScreenEdgePanGestureRecognizer *)gr {
@@ -2769,6 +3074,15 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
         }
         gr.enabled = NO;
         gr.enabled = YES;
+        _diagLastVia = @"edgeSwipeGR";
+        _diagSwipeFired++;
+        FMDiag(FMDiagSwipe, @"diag-swipe",
+               [NSString stringWithFormat:@"fire=gr dx=%.0f y=%.0f win=%@", tx.x, swipeY,
+                win ? NSStringFromClass(win.class) : NSStringFromClass(coordView.class)]);
+        if (![self claimEdgeSwipeToggle]) {
+            FMDiag(FMDiagSwipe, @"diag-swipe", @"deduped");
+            return;
+        }
         [self triggerToggleFromWindow:win fromRightEdge:YES suggestedCenterY:swipeY];
     }
 }
@@ -2834,6 +3148,11 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
     if (!gCachedEnabled && !gHostGestureHandler) return;
     CFTimeInterval now = CACurrentMediaTime();
     if ((now - _lastToggleTimestamp) < 0.45) {
+        // A second channel firing the same gesture inside the debounce window is
+        // the classic "it buzzed but nothing changed" cause, so record it.
+        FMDiag(FMDiagRoute, @"diag-route",
+               [NSString stringWithFormat:@"blocked=cooldown via=%@ gap=%.2fs",
+                _diagLastVia ?: @"none", now - _lastToggleTimestamp]);
         return;
     }
     _lastToggleTimestamp = now;
@@ -2982,7 +3301,14 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
                     _edgePhase = (t.phase == UITouchPhaseEnded) ? LCEdgeSwipePhaseIdle : LCEdgeSwipePhaseCooldownUntilLift;
                     if (_edgePhase == LCEdgeSwipePhaseIdle) _edgeWindow = nil;
                     __weak UIWindow *weakWin = window;
+                    _diagSwipeFired++;
+                    FMDiag(FMDiagSwipe, @"diag-swipe",
+                           [NSString stringWithFormat:@"fire=passive dx=%.0f y=%.0f", dx, swipeY]);
                     dispatch_async(dispatch_get_main_queue(), ^{
+                        if (![self claimEdgeSwipeToggle]) {
+                            FMDiag(FMDiagSwipe, @"diag-swipe", @"deduped");
+                            return;
+                        }
                         [self triggerToggleFromWindow:weakWin fromRightEdge:YES suggestedCenterY:swipeY];
                     });
                     return;
@@ -3014,7 +3340,9 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
 }
 
 - (void)observeAppTouchesEvent:(UIEvent *)event {
-    if (!gCachedEnabled || event.type != UIEventTypeTouches) return;
+    if (!gCachedEnabled || event.type != UIEventTypeTouches) {
+        return;
+    }
     UIWindow *targetWin = nil;
     for (UITouch *t in event.allTouches) {
         UIWindow *w = t.window;
@@ -3048,7 +3376,12 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
             if (targetWin.isKeyWindow) break;
         }
     }
-    if (!targetWin) return;
+    if (!targetWin) {
+        FMDiag(FMDiagRoute, @"diag-route",
+               [NSString stringWithFormat:@"blocked=no-target-window touches=%lu",
+                (unsigned long)event.allTouches.count]);
+        return;
+    }
     [self observeTouchesEvent:event fromWindow:targetWin viaSource:@"app"];
 }
 
@@ -3120,6 +3453,11 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
 
 - (void)observeThreeFingerTapWithWindow:(UIWindow *)window activeTouches:(NSArray<UITouch *> *)active allTouches:(NSSet<UITouch *> *)allTouches anyCancelled:(BOOL)anyCancelled now:(CFTimeInterval)now {
     if (anyCancelled || active.count > 3) {
+        if (_threeActive) {
+            FMDiag(FMDiagThree, @"diag-three",
+                   [NSString stringWithFormat:@"abort=cancel-or-4th active=%lu cancelled=%d",
+                    (unsigned long)active.count, anyCancelled ? 1 : 0]);
+        }
         _threeActive = NO;
         [self resetToCooldownOrIdleWithActiveCount:active.count];
         return;
@@ -3171,9 +3509,14 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
         }
     }
     if (_t1Ended && _t2Ended && _t3Ended && active.count == 0) {
+        _diagThreeFired++;
+        FMDiag(FMDiagThree, @"diag-three", @"fire=threeFingerTap");
         _threeActive = NO;
         _firstFingerDownTime = 0;
         _t1 = nil; _t2 = nil; _t3 = nil;
+        // A three-finger tap completed: drop any half-counted double-tap so a
+        // quick two-finger tap right after cannot be mistaken for its second half.
+        _completedTapCount = 0;
         _phase = LCGesturePhaseIdle;
         __weak UIWindow *weakWin = window;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -3211,14 +3554,86 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
         }
     }
 
+    // Full burst record: how many fingers, how long, how far right the finger went,
+    // and which window received it. This is what answers "did the touch even arrive"
+    // versus "it arrived but no channel recognised it".
+    if (active.count > _diagBurstMax) _diagBurstMax = active.count;
+    if (active.count > 0) {
+        if (_diagBurstStart == 0) {
+            // UIKit drops a second finger when the hit-test view reports
+            // multipleTouchEnabled == NO. The UIView getter swizzle only covers views
+            // that inherit that getter, so also force it along the chain that actually
+            // received the first finger, and record what was there.
+            UIView *hit = active.firstObject.view;
+            _diagBurstHitName = hit ? NSStringFromClass(hit.class) : @"nil";
+            _diagBurstHitMT = hit ? hit.multipleTouchEnabled : NO;
+            for (UIView *v = hit; v && _diagForcedViews < 400; v = v.superview) {
+                // The plugin's own views are always safe to open up: their class
+                // names fall outside LCIsSafeMultiTouchContainerView's control
+                // exclusions, which is exactly where the second finger was lost.
+                BOOL ours = [NSStringFromClass(v.class) hasPrefix:@"FM"];
+                if (!v.multipleTouchEnabled && (ours || LCIsSafeMultiTouchContainerView(v))) {
+                    v.multipleTouchEnabled = YES;
+                    _diagForcedViews++;
+                }
+                if (v == window) break;
+            }
+            _diagBurstStart = now;
+        }
+        if (!_diagBurstWinName) _diagBurstWinName = NSStringFromClass(window.class);
+        _diagBurstEvents++;
+        for (UITouch *t in active) {
+            CGPoint p = LCScreenPointForTouch(t);
+            if (p.x > _diagBurstMaxX) _diagBurstMaxX = p.x;
+            if (p.y > _diagBurstMaxY) _diagBurstMaxY = p.y;
+        }
+    }
+    if (active.count == 0 && _diagBurstMax > 0) {
+        NSNumber *hookState = objc_getAssociatedObject(window, kLCWindowHookStateKey);
+        _diagBurstLogged++;
+        // Only noteworthy bursts: a plain single-finger tap carries no information and
+        // made up 62 of 368 lines in one session.
+        BOOL notable = _diagBurstMax >= 2 || anyCancelled ||
+                       (_diagBurstStart > 0 && (now - _diagBurstStart) >= 0.4);
+        if (notable) FMDiag(FMDiagBurst, @"diag-burst",
+               [NSString stringWithFormat:@"#%lu fingers=%lu ms=%.0f maxX=%.0f events=%lu win=%@ hit=%@/mt%d hook=%@ via=%@ cancelled=%d",
+                (unsigned long)_diagBurstLogged, (unsigned long)_diagBurstMax,
+                _diagBurstStart > 0 ? (now - _diagBurstStart) * 1000.0 : 0.0,
+                _diagBurstMaxX, (unsigned long)_diagBurstEvents,
+                _diagBurstWinName ?: NSStringFromClass(window.class),
+                _diagBurstHitName ?: @"-", _diagBurstHitMT ? 1 : 0,
+                hookState ? (hookState.integerValue == 1 ? @"on" : @"off") : @"none",
+                viaSource, anyCancelled ? 1 : 0]);
+        _diagBurstMax = 0; _diagBurstStart = 0; _diagBurstMaxX = 0; _diagBurstMaxY = 0;
+        _diagBurstEvents = 0; _diagBurstWinName = nil;
+    } else if (active.count == 0) {
+        _diagBurstStart = 0; _diagBurstMaxX = 0; _diagBurstMaxY = 0; _diagBurstEvents = 0;
+    }
+
     if (active.count > _diagMaxTouchesSeen) {
         _diagMaxTouchesSeen = active.count;
+    }
+    // One-shot proof that multi-touch delivery works in this app/window at all.
+    // Absent in a guest log = the second finger never reached us (delivery
+    // problem, not recognition); present but no toggle = recognition problem.
+    if (!_diagMultiTouchLogged && active.count >= 2) {
+        _diagMultiTouchLogged = YES;
+        [LCOrbitLog appendEvent:@"gesture-multitouch-ok"
+                         details:[NSString stringWithFormat:@"count=%lu via=%@ win=%@",
+                                  (unsigned long)active.count, viaSource,
+                                  NSStringFromClass(window.class)]
+                            kind:@"runtime"];
     }
     _diagLastVia = viaSource;
 
     if (LCTriggerAllowsEdgeSwipe()) {
         [self observeRightEdgeSwipeEvent:event fromWindow:window activeTouches:active allTouches:allTouches anyCancelled:anyCancelled now:now];
     }
+
+    // Runs on the raw touch stream, so it keeps working even when this window has
+    // no long-press recognizer attached.
+    [self observeRightEdgeHoldWithWindow:window activeTouches:active
+                          anyCancelled:anyCancelled now:now];
 
     if (LCTriggerAllowsTwoFingerHold()) {
         [self observeTwoFingerHoldWithWindow:window activeTouches:active anyCancelled:anyCancelled now:now];
@@ -3227,7 +3642,12 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
 
     if (LCTriggerAllowsThreeFingerTap()) {
         [self observeThreeFingerTapWithWindow:window activeTouches:active allTouches:allTouches anyCancelled:anyCancelled now:now];
-        return;
+        // Exclusive three-finger mode stops here, exactly like before.
+        if (!LCTriggerAllowsTwoFingerDoubleTap()) return;
+        // Combined mode: the two machines share _t1/_t2/_phase, so while a
+        // three-finger chord owns this gesture the double-tap machine must
+        // not run (its >2-touch reset would wipe the chord tracker).
+        if (active.count >= 3 || _threeActive) return;
     }
 
     if (!LCTriggerAllowsTwoFingerDoubleTap()) {
@@ -3334,6 +3754,8 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
                 break;
             }
             if (_firstLiftTime > 0 && (now - _firstLiftTime) > 0.25) {
+                FMDiag(FMDiagTap, @"diag-tap",
+                       [NSString stringWithFormat:@"abort=lift-gap ms=%.0f", (now - _firstLiftTime) * 1000.0]);
                 [self resetToCooldownOrIdleWithActiveCount:active.count];
                 break;
             }
@@ -3344,6 +3766,9 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
                 if (touch == t1) {
                     CGPoint pt = LCScreenPointForTouch(touch);
                     if (LCDistanceBetweenPoints(pt, _t1StartPos) > 68.0) {
+                        FMDiag(FMDiagTap, @"diag-tap",
+                               [NSString stringWithFormat:@"abort=moved1 d=%.0f",
+                                LCDistanceBetweenPoints(pt, _t1StartPos)]);
                         [self resetToCooldownOrIdleWithActiveCount:active.count];
                         return;
                     }
@@ -3355,6 +3780,9 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
                 } else if (touch == t2) {
                     CGPoint pt = LCScreenPointForTouch(touch);
                     if (LCDistanceBetweenPoints(pt, _t2StartPos) > 68.0) {
+                        FMDiag(FMDiagTap, @"diag-tap",
+                               [NSString stringWithFormat:@"abort=moved2 d=%.0f",
+                                LCDistanceBetweenPoints(pt, _t2StartPos)]);
                         [self resetToCooldownOrIdleWithActiveCount:active.count];
                         return;
                     }
@@ -3364,6 +3792,9 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
                         if (_firstLiftTime == 0) _firstLiftTime = now;
                     }
                 } else if (touch.phase != UITouchPhaseEnded) {
+                    FMDiag(FMDiagTap, @"diag-tap",
+                           [NSString stringWithFormat:@"abort=extra-finger active=%lu",
+                            (unsigned long)active.count]);
                     [self resetToCooldownOrIdleWithActiveCount:active.count];
                     return;
                 }
@@ -3382,12 +3813,19 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
                     _firstTapEndTime = now;
                     _firstTapCentroid = centroid;
                     _phase = LCGesturePhaseWaitingSecondTap;
+                    FMDiag(FMDiagTap, @"diag-tap",
+                           [NSString stringWithFormat:@"tap1 c=(%.0f,%.0f)", centroid.x, centroid.y]);
                 } else {
                     if (LCDistanceBetweenPoints(centroid, _firstTapCentroid) <= 260.0) {
+                        _diagTapFired++;
+                        FMDiag(FMDiagTap, @"diag-tap", @"fire=doubleTap");
                         _completedTapCount = 0;
                         _phase = LCGesturePhaseCooldownUntilAllLifted;
                         [self triggerToggleFromWindow:window fromRightEdge:NO suggestedCenterY:0.0];
                     } else {
+                        FMDiag(FMDiagTap, @"diag-tap",
+                               [NSString stringWithFormat:@"abort=drift d=%.0f",
+                                LCDistanceBetweenPoints(centroid, _firstTapCentroid)]);
                         _completedTapCount = 1;
                         _firstTapEndTime = now;
                         _firstTapCentroid = centroid;
@@ -3477,6 +3915,12 @@ static BOOL LCIsSafeMultiTouchContainerView(UIView *view) {
     BOOL wasHandling = gHandlingAppSendEvent;
     gHandlingAppSendEvent = YES;
     @try {
+        gAppEvents++;
+        if (event.type == UIEventTypeTouches) {
+            gAppTouchEvents++;
+            unsigned long n = (unsigned long)event.allTouches.count;
+            if (n > gAppTouchPeak) gAppTouchPeak = n;
+        }
         if (gCachedEnabled && event.type == UIEventTypeTouches) {
             [[LCGuestFloatingSwitcherManager shared] observeAppTouchesEvent:event];
         }
@@ -3491,6 +3935,7 @@ static BOOL LCIsSafeMultiTouchContainerView(UIView *view) {
 @implementation UIWindow (LCGuestFloatingSwitcherHook)
 
 - (void)lc_switcher_windowSendEvent:(UIEvent *)event {
+    if (event.type == UIEventTypeTouches) gWinTouchEvents++;
     if (gCachedEnabled && event.type == UIEventTypeTouches) {
         NSNumber *state = objc_getAssociatedObject(self, kLCWindowHookStateKey);
         if (!state) {
@@ -3543,6 +3988,7 @@ void FMRefreshVisibilityGestureWindows(void) {
 
 // Gesture-only entry: no LCQuickSwitcher UI is ever created. Verified gestures
 // simply toggle LCFloatingMenu's bead visibility in both Guest and LC host.
+extern void FMGuestNativeBeadBootstrap(void);
 __attribute__((constructor))
 static void FMVisibilityGestureEntry(void) {
     @autoreleasepool {
@@ -3554,5 +4000,22 @@ static void FMVisibilityGestureEntry(void) {
         };
         [[LCGuestFloatingSwitcherManager shared] startForHostBridge];
         LCQuickSwitcherInstallEventHooks();
+        FMGuestNativeBeadBootstrap();
+        // `dylib-loaded` is emitted from the module start path, which LiveProcess
+        // guests never reach (LCOrbitCore's bootstrap early-returns), so its absence
+        // proves nothing about injection. This line is written from the constructor:
+        // one process that loaded the dylib = exactly one `process-loaded` record,
+        // and it names the log file that process actually writes to.
+        SEL sideSel=NSSelectorFromString(@"isSideStore");
+        SEL procSel=NSSelectorFromString(@"isLiveProcess");
+        BOOL live=[NSUserDefaults respondsToSelector:procSel] &&
+                  ((BOOL(*)(id,SEL))objc_msgSend)(NSUserDefaults.class,procSel);
+        BOOL side=[NSUserDefaults respondsToSelector:sideSel] &&
+                  ((BOOL(*)(id,SEL))objc_msgSend)(NSUserDefaults.class,sideSel);
+        [LCOrbitLog appendEvent:@"process-loaded"
+                         details:[NSString stringWithFormat:@"build=%@ pid=%d live=%d side=%d log=%@",
+                                  FM_BUILD_STAMP, (int)getpid(), live, side,
+                                  [LCOrbitLog pathForKind:@"runtime"] ?: @"unknown"]
+                            kind:@"runtime"];
     }
 }

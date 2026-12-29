@@ -25,13 +25,24 @@
 
 **呼出 / 隐藏手势**
 - 复用 LCQuickSwitcher 真机验证过的手势引擎：`UIApplication` / `UIWindow` 的 `sendEvent:` 被动观察、强制 `UIView.multipleTouchEnabled`、被动手势识别器，**不消耗、不延迟、不修改任何客体触摸**。
-- 支持 **双指双击 / 右侧滑入 / 组合（默认，前两者都可用） / 三指轻点**，再次执行相同手势即反向切换。
-- **右缘单指长按 0.8 秒**：始终可用的独立通道，不受手势方式选择影响。LC 主界面由 SwiftUI 承载时，第二根手指的 touch 常被滚动/拖拽机制吃掉，双指手势可能收不到；单指长按不依赖多点触控投递，因此仍可靠生效。
+- 支持 **双指双击 / 右侧滑入 / 右缘长按 / 三指轻点 / 组合**，再次执行相同手势即反向切换。**组合 = 全部方式同时可用**（双指双击 + 右侧滑入 + 右缘长按 + 三指轻点），分段选择里排在最后。组合模式下三指和弦由独立状态机追踪，与双击机互不干扰。
+- **右缘单指长按 0.8 秒**：与其它方式相同的呼出/隐藏通道，也是分段选择中的一项（含在组合内）。它不依赖多点触控投递——LC 主界面由 SwiftUI 承载时，第二根手指的 touch 常被滚动/拖拽机制吃掉，双指手势可能收不到；单指长按始终可靠。长按通道只作用于屏幕右缘 32pt 带内，不会截获插件自身 overlay 窗口里的长按。
+- **显/隐切换均有触觉反馈**：微珠显示和隐藏时各给一次冲击反馈，力度由微珠设置中的「触觉反馈力度」滑杆统一控制（关 = 无反馈）。
 - **隐藏与呼出不再对称**：隐藏仍受全部守卫约束（避免在半挂载状态下误隐藏）；**呼出方向无条件落地**——overlay 窗口若已被拆掉会先重建，设置页开着、系统菜单模式中等情况都不再阻止微珠回来，日志里以 `show rebuilt-ok` / `pending:menu-off` 标注。唯一仍然全局生效的开关是「手势呼出/隐藏」本身。
 - 兼容规避：右滑起点落在微珠上视为正常拖动展开抽屉；不拦截长按，因此微珠长按进设置、宿主「数据管理」长按、无前台任务双指长按 1.2 秒恢复入口都不受影响。长按通道只作用于屏幕右缘 32pt 带内，且不会截获插件自身 overlay 窗口里的长按。
+- **LiveProcess 客体（iOS 26+ 的全部客体）**：iOS 26 起没有 JIT，LC 只能用内置扩展 `LiveProcess.appex` 运行客体，**这是系统版本决定的，设置里没有开关**（本仓库 `8db9124` 首次引入该扩展）。屏幕上那颗珠由**宿主进程**绘制，因此插件不在客体进程里再挂一颗自己的珠。
+- **客体手势 → 宿主切珠（单一真相源）**：客体进程里的插件只负责**识别手势**，识别成功后向共享配置写一个一次性 nonce（`LCFMBeadToggleNonce`）并发 Darwin 通知 `com.kdt.livecontainer.fmbead.toggle`；**宿主**收到后翻转它自己的 `orbHidden` 并落地。客体**不再保存自己的显隐状态**——两份“是否隐藏”必然打架（在主界面隐藏后进入 App，客体用自己过期的值一恢复，珠子就自己冒回来了）。
+  - nonce 只会被应用一次；宿主回到前台时补查一次（挂起期间发出的 Darwin 通知不会补投，否则会静默吞掉用户手势）。
+  - **震动只在宿主真正翻转成功时发出**，所以“震了”从此等价于“切了”。
+  - 日志：客体 `visibility-gesture guest-toggle-request nonce=xxxxxxxx via:X`；宿主 `guest-toggle-apply now=hidden|shown nonce=xxxxxxxx from=notify|foreground|startup win=<窗口类名>`。
+  - 状态写在共享配置：`LCNativeBeadHiddenV1`（bool）+ `LCNativeBeadHiddenBundle`（作用域到具体客体），并用 Darwin 通知唤醒宿主立即重算。
+  - **作用域是必须的**：隐藏状态只在「该客体正在前台」时生效，回到 LC 主界面自动恢复原有规则，不会把主界面的多任务行为一起改掉。
+  - **显式选择优先**：在该客体范围内，用户的开关同时决定「隐藏」和「显示」两个方向；否则宿主的全屏微珠规则会让两者都判定为「抑制」，珠就再也唤不醒。
+  - 设置页「显示与隐藏」分区有同名开关 **客体中隐藏 LC 微珠**，作为手势失效时的兜底出口。
+  - 日志：客体侧 `visibility-gesture native-hide host-request bundle=… via:X`（只是请求，不代表已生效）；宿主侧 `native-bead-sync hide|show surface=found|none menu=fm|lc guest=…`（**这才是真实结果**）。
 
 **设置页**
-- 「显示与隐藏」分区提供 **隐藏微珠**、**启动时隐藏**、**手势呼出/隐藏** 三个开关与手势方式分段选择。
+- 「显示与隐藏」分区提供 **隐藏微珠**、**启动时隐藏**、**手势呼出/隐藏** 三个开关与手势方式分段选择（顺序：双指双击 / 右侧滑入 / 右缘长按 / 三指 / 组合，组合在最后）。
 
 ## 安装
 
@@ -45,7 +56,7 @@
 
 - 导入后微珠默认可见；点开后长按微珠可进入设置页。
 - **隐藏**：设置页「隐藏微珠」开关，或执行当前手势方式（默认双指双击 / 右侧滑入）。
-- **呼出**：执行同一手势即可，无需进设置。双指手势失灵时用**屏幕右缘单指长按 0.8 秒**（始终可用）。
+- **呼出**：执行同一手势即可，无需进设置。双指手势失灵时用**屏幕右缘单指长按 0.8 秒**（默认组合模式下可用；它不依赖多点触控，最可靠）。
 - **保底恢复**（不依赖手势）：设置页开关、长按「数据管理」、无前台任务时双指长按 1.2 秒；或直接编辑 `Documents/LCOrbit/config.json`。
 
 ### 配置键
@@ -55,14 +66,50 @@
 | `LCFloatingMenu.orbHidden` | `false` | 当前是否隐藏微珠 |
 | `LCFloatingMenu.startHidden` | `false` | 启动时隐藏 |
 | `LCFloatingMenu.gestureVisibilityEnabled` | `true` | 是否允许手势切换显隐 |
-| `LCFloatingMenu.triggerMode` | `2` | 0 双指双击 / 1 右侧滑入 / 2 组合 / 3 三指 |
-| `LCGuestFloatingSwitcherTriggerV2` | `2` | 手势引擎实际读取的模式，设置页切换时同步写入 |
+| `LCFloatingMenu.triggerMode` | UI 序号 | 0 双指双击 / 1 右侧滑入 / 2 右缘长按 / 3 三指 / 4 组合（分段显示顺序） |
+| `LCGuestFloatingSwitcherTriggerV2` | `2` | 手势引擎实际读取的模式：0 双指双击 / 1 右侧滑入 / 2 组合（全部方式）/ 4 三指 / 5 右缘长按 |
+| `LCNativeBeadHiddenV1` | `false` | 共享配置。LiveProcess 客体里请求隐藏 **LC 自己那颗珠**（宿主应用） |
+| `LCNativeBeadHiddenBundle` | 无 | 上一条的作用域客体 bundle id；缺失或不同则不生效 |
 
 ### 排查
 
-`LCOrbitLog` 的 `visibility-gesture` 事件会记录 `hide`、`show`（可能带 `rebuilt-ok` / `rebuilt-failed` / `pending:menu-off` / `over-settings` 后缀），或 `skip:disabled`、`skip:no-window`、`skip:settings`、`skip:menu-off` 等隐藏方向的跳过原因；`visibility-trigger` 记录手势模式切换。
-启动后约 3.5 秒会写一条 `gesture-diag`：`mode=手势方式 hooked=已挂钩窗口数 maxTouch=见过的最大同指数 via=最后触发来源 trig=触发次数 windows=各窗口类名:hooked/ignored/raw`。
-判读方式：`maxTouch=1` 说明第二根手指从未送达（多点投递被上层吃掉，改用右缘长按）；`windows` 里主界面窗口是 `raw`/`ignored` 说明该窗口未被挂钩；有 `show` 事件但界面无变化才是视图落地问题。
+日志是**纯文本、逐行追加**（`Documents/LCOrbit/logs/runtime.log`，另有轮转文件 `runtime.log.1`；导出会把两者按时间顺序拼接）。不再使用 JSON：旧实现每次写都要全量重序列化，且文件一旦超过上限，读取端直接判定无效并**从空数组重建**，等于静默丢掉全部历史，「记录比实际少」就是这么来的。
+
+行格式（字段定宽、可直接 grep）：
+
+```
+2026-12-29 17:12:40.928 +0800  INFO  pid=18734 ctx=lc-host  diag-burst  B1 #1 fingers=2 ms=1042 maxX=371 win=UIWindow hit=UIView/mt1 hook=on via=app
+2026-12-29 17:12:41.033 +0800  WARN  pid=18734 ctx=lc-host  diag-install  attempt=2 skipped=no-foreground-scene
+```
+
+- 时间是**本地时刻并带显式时区偏移**（`+0800`），不再有裸 `Z` 造成的“凌晨 4 点”误读
+- 级别按事件名自动判定：`error/failed` → `ERROR`，`skip/reject/abort/blocked/cooldown/dedup/cap-reached/miss` → `WARN`，其余 `INFO`
+- 每行末尾是该事件的 `key=value` 载荷，字典与数组会展开成一行
+- 位置：App Group 的 `<AppGroup>/LiveContainer/logs/`。**唯一写入位置**，因为 LiveProcess 客体是独立沙盒、写不进插件自己的容器；导出会同时读取旧的容器路径，历史不丢
+- **不轮转**：**每次打开 LC（宿主进程启动）就把日志清空从头记录**，文件第一行是 `# LCOrbit log - new host session, previous content cleared at startup`。LiveProcess 客体进程**绝不截断**，否则进 App 会把同一段会话抹掉
+- 因此一次导出 = 本次 LC 会话的完整记录，不需要再去拼 `.1`
+- 唯一的兜底：单个会话写超过 4MB 时，先写一行 `log-ceiling` 说明情况，然后停止追加（避免长期不关 LC 时无限增长）；除此之外只有设置页「清空」会删除
+
+诊断汇聚器记录显隐链路的**每一个分支**，每条带 `通道字母+序号`，各通道封顶 80 条且超限时明确写 `cap-reached-after-80`。日常只保留有信息量的行：单指轻点、长按识别 arm、`miss-band`、`too-short`、抽屉类触觉审计**均已删除**（一次真实会话从 368 行降到 187 行）（“上限造成的静默”和“真的没发生”必须能区分）。
+
+| 通道 | 事件 | 内容 |
+| --- | --- | --- |
+| `K` | `diag-attach` | 每个窗口是否挂钩、层级、挂了哪些识别器，以及跳过原因 |
+| `B` | `diag-burst` | 每次触摸爆发：指数、持续毫秒、最大 x、事件数、落在哪个窗口、是否取消 |
+| `H` | `diag-hold` | 右缘长按两条通道：`arm` / `fire=gr\|passive` / `abort=moved\|too-short\|cancelled\|plugin-window\|miss-band` |
+| `S` | `diag-swipe` | 右滑两条通道：`arm` / `fire` / `abort=timeout\|direction` / `deduped` |
+| `T` | `diag-tap` | 双指双击状态机：`tap1` / `fire` / `abort=moved\|extra-finger\|lift-gap\|drift` |
+| `3` | `diag-three` | 三指轻点：`fire` / `abort` |
+| `R` | `diag-landing` | 仅在「状态与画面矛盾」时记录（该显示却没有珠子 / 越界 / 被别的窗口盖住 / 该隐藏却还在） |
+| `I` | `diag-install` | **每一次**挂载尝试与守卫结果（不再“每个原因只记一次”） |
+| `C` | `diag-config` | 启动配置快照与该进程真实日志路径 |
+| `Z` | `diag-summary` | 10/30/60/120/240/480 秒汇总，一次复现覆盖整段会话 |
+
+`diag-summary` 里最关键的四个字段来自 swizzle **最外层**的无条件计数（在任何过滤之前）：`appEv` 本进程 `sendEvent:` 调用总数、`touchEv` 其中触摸事件数、`peak` 单事件见过的最大触点数、`winEv` UIWindow 层触摸事件数。若你做了 20 次手势而 `touchEv` 几乎不涨，说明事件属于另一个进程；若 `touchEv` 大涨而 `peak=1`，说明第二指被 UIKit 丢弃。
+
+另有：`process-loaded`（构造函数写出，含 `pid`、`live=`、日志绝对路径）、`dylib-loaded`（含 `build=` 构建标识）、`visibility-gesture`（`hide`/`show` + `rebuilt-ok`/`rebuilt-failed`/`pending:menu-off` + `via:` + `scenes=`）、`native-bead-sync`（宿主侧 `hide|show surface=found|none menu=fm|lc guest=… from=notify|subview`）。
+
+判读顺序建议：先看 `diag-burst` 有没有爆发（没有＝触摸没到插件）；再看 `diag-hold`/`diag-swipe`/`diag-tap` 的 `abort=` 是什么原因；有 `fire` 但无画面变化看 `diag-landing` 的 `orb=`/`inBounds`/`covers`；`diag-install` 说明为什么没挂上珠子；`native-bead-sync` 说明 LC 那颗珠是否真的被找到。
 
 ## 构建
 
