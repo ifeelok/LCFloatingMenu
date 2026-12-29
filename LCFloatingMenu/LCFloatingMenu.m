@@ -32,7 +32,7 @@
 
 // Semantic version is maintained here; the exact source commit is embedded
 // automatically by LCOrbit/Build/build.sh for reliable update comparison.
-#define FM_MENU_VERSION @"1.2.1"
+#define FM_MENU_VERSION @"1.2.2"
 #ifndef FM_BUILD_COMMIT
 #define FM_BUILD_COMMIT @"unknown"
 #endif
@@ -59,6 +59,7 @@ static NSString *const FMUpdateReleaseAvailable=@"LCFloatingMenuUpdateReleaseAva
 // unavailable.
 static NSUInteger FMUpdateRequestSequence=0;
 static NSUInteger FMUpdateAcceptedSequence=0;
+static void FMLog(NSString *event,NSString *detail);   // defined with the other log helpers
 static void FMFetchUpdateRelease(NSTimeInterval timeout,void (^completion)(NSDictionary *,NSError *,NSUInteger)) {
     NSUInteger sequence=++FMUpdateRequestSequence;
     NSError *requestError=nil;
@@ -66,8 +67,15 @@ static void FMFetchUpdateRelease(NSTimeInterval timeout,void (^completion)(NSDic
     if(!request) {completion(nil,requestError,sequence);return;}
     [LCOrbitGitHub performRequest:request completion:^(NSData *data,NSHTTPURLResponse *response,NSError *error) {
         if(error || response.statusCode!=200) {
+            // Without this line a "GitHub 拒绝访问" report cannot be told apart from an
+            // exhausted quota: the two need opposite remedies (drop the Token vs. add one).
+            FMLog(@"update-check",[NSString stringWithFormat:@"fail http=%ld err=%ld token=%d quota=%d",
+                (long)response.statusCode,(long)error.code,
+                [request valueForHTTPHeaderField:@"Authorization"].length>0?1:0,
+                [LCOrbitGitHub responseIndicatesRateLimit:response]?1:0]);
             NSError *failure=error?:[NSError errorWithDomain:@"LCFloatingMenu.Update" code:response.statusCode
-                userInfo:@{NSLocalizedDescriptionKey:[LCOrbitGitHub messageForStatusCode:response.statusCode]}];
+                userInfo:@{NSLocalizedDescriptionKey:[LCOrbitGitHub messageForStatusCode:response.statusCode
+                    response:response]}];
             completion(nil,failure,sequence);return;
         }
         id json=data.length?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
@@ -8009,7 +8017,7 @@ static BOOL sHasAttemptedAutoLaunch=NO;
             if(![owner isGitHubPageVisible]) return;
             NSString *message=nil;
             if(failure) message=@"连接 GitHub 失败，请检查网络后重试。";
-            else if(response.statusCode!=200) message=[LCOrbitGitHub messageForStatusCode:response.statusCode];
+            else if(response.statusCode!=200) message=[LCOrbitGitHub messageForStatusCode:response.statusCode response:response];
             else {
                 id json=data.length?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
                 id login=[json isKindOfClass:NSDictionary.class]?json[@"login"]:nil;

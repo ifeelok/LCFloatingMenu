@@ -28,5 +28,9 @@ NS_ASSUME_NONNULL_BEGIN
                   completion:(void (^)(NSData * _Nullable, NSHTTPURLResponse * _Nullable, NSError * _Nullable))completion;
 /// Always returns local, bounded messages, never GitHub bodies or credentials.
 + (NSString *)messageForStatusCode:(NSInteger)status;
+/// GitHub answers a rejected Token and an exhausted quota with the same 403, but the
+/// remedy is the opposite (remove the Token vs. add one). The headers decide.
++ (BOOL)responseIndicatesRateLimit:(nullable NSHTTPURLResponse *)response;
++ (NSString *)messageForStatusCode:(NSInteger)status response:(nullable NSHTTPURLResponse *)response;
 @end
 NS_ASSUME_NONNULL_END

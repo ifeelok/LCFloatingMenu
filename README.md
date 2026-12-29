@@ -144,11 +144,13 @@ bash scripts/build.sh
 - 列表：`https://api.github.com/repos/ifeelok/LCFloatingMenu/releases/latest`
 - 安装包只接受 `https://github.com/ifeelok/LCFloatingMenu/releases/download/<tag>/LCFloatingMenu.dylib`，下载后经 SHA-256 校验、替换、重新签名，失败则回滚
 - 仓库地址集中在 `LCOrbit/Core/LCOrbitGitHub.h` 的 `LCOrbitReleaseRepo`，检查、下载白名单、校验三处都由它拼出，不会再各指一处
+- **本仓库是 public，所以 Token 只是可选优化**：Keychain 里存着一个不可用的 Token（未授权该组织、或 fine-grained Token 关掉了公开仓库读取）会让 GitHub 对**匿名也能成功**的请求回 403。现在带 Token 的 401/403 会**自动去掉凭据重试一次**，「GitHub 拒绝访问」不再因此卡死
+- 反过来，若 403 其实是**额度**（无 Token 时按出口 IP 计 60 次/小时，共享网络很容易撞满），匿名重试无意义，因此直接报「额度已用尽 + 约 N 分钟后恢复 + 填 Token 可提高额度」。日志行 `update-check fail http=403 err=0 token=1 quota=0` 可区分两者
 
 Release 正文**必须**带这两行，否则客户端判定「发布信息不完整」而拒绝更新（`scripts/release_meta.sh` 生成，CI 的发布步骤会自动追加）：
 
 ```
-FM_VERSION=1.2.1
+FM_VERSION=1.2.2
 FM_COMMIT=<构建所用的 40 位 commit>
 ```
 

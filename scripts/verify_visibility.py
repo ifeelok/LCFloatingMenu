@@ -49,6 +49,12 @@ checks = [
     ("no stale upstream release URLs", all(
         "dompling/LC-SS-widget-export" not in path.read_text(encoding="utf-8")
         for path in (menu_path, github_path, github_h_path, release_path))),
+    # The repository is public, so an unusable Token must not be able to block the
+    # check: without the credential-free retry a stored Token turns "检查更新" into
+    # a permanent "GitHub 拒绝访问".
+    ("anonymous retry for a rejected token",
+        "allowingAnonymousRetry:YES" in github_path.read_text(encoding="utf-8")
+        and "responseIndicatesRateLimit" in github_path.read_text(encoding="utf-8")),
 ]
 
 failed = [label for label, ok in checks if not ok]

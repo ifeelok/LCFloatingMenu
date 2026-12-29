@@ -136,7 +136,7 @@ static const NSUInteger GHAssetLimit=32*1024*1024;
     didReceiveResponse:(NSURLResponse *)response completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
     self.response=[response isKindOfClass:NSHTTPURLResponse.class]?(id)response:nil;
     if(self.response.statusCode!=200) self.failure=GHError(self.response.statusCode,
-        [LCOrbitGitHub messageForStatusCode:self.response.statusCode]);
+        [LCOrbitGitHub messageForStatusCode:self.response.statusCode response:self.response]);
     else if(response.expectedContentLength>(int64_t)GHAssetLimit) self.failure=GHError(9,@"插件文件超过下载大小限制，已取消更新。");
     completionHandler(self.failure?NSURLSessionResponseCancel:NSURLSessionResponseAllow);
 }
@@ -185,7 +185,8 @@ static const NSUInteger GHAssetLimit=32*1024*1024;
     if(!metadata) {completion(nil,nil,error);return;}
     [self performRequest:metadata completion:^(NSData *data,NSHTTPURLResponse *response,NSError *failure) {
         if(failure || response.statusCode!=200) {
-            completion(nil,response,failure?:GHError(response.statusCode,[self messageForStatusCode:response.statusCode]));return;
+            completion(nil,response,failure?:GHError(response.statusCode,
+                [self messageForStatusCode:response.statusCode response:response]));return;
         }
         id json=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
         NSArray *assets=[json isKindOfClass:NSDictionary.class] && [json[@"assets"] isKindOfClass:NSArray.class]?json[@"assets"]:nil;
@@ -277,6 +278,17 @@ static const NSUInteger GHAssetLimit=32*1024*1024;
 }
 + (void)performRequest:(NSURLRequest *)request
            completion:(void (^)(NSData *,NSHTTPURLResponse *,NSError *))completion {
+    [self performRequest:request allowingAnonymousRetry:YES completion:completion];
+}
+// A saved Token is only an optimisation for this repository, which is public. An
+// unusable one (organisation/SAML authorisation withheld, or a fine-grained Token
+// created without public-read) makes GitHub answer 403 to requests that succeed
+// anonymously - the symptom "GitHub 拒绝访问" on a release the browser opens fine.
+// One credential-free retry turns that into a working check; when the response is a
+// rate-limit rejection instead, the anonymous bucket is smaller, so retrying cannot
+// help and the message has to say which case the user is in.
++ (void)performRequest:(NSURLRequest *)request allowingAnonymousRetry:(BOOL)retry
+           completion:(void (^)(NSData *,NSHTTPURLResponse *,NSError *))completion {
     if(!GHAPIURL(request.URL) || ![request.HTTPMethod isEqualToString:@"GET"]) {
         completion(nil,nil,GHError(6,@"GitHub 请求仅允许通过 HTTPS 读取 api.github.com。"));return;
     }
@@ -293,13 +305,53 @@ static const NSUInteger GHAssetLimit=32*1024*1024;
         [session finishTasksAndInvalidate];
         // Do not forward networking userInfo (which can contain the request).
         NSError *failure=error?GHError(error.code,@"GitHub 请求失败，请检查网络连接后重试。"):nil;
-        completion(data,[response isKindOfClass:NSHTTPURLResponse.class]?(NSHTTPURLResponse *)response:nil,failure);
+        NSHTTPURLResponse *http=[response isKindOfClass:NSHTTPURLResponse.class]?(NSHTTPURLResponse *)response:nil;
+        if(!failure && retry && http && (http.statusCode==401||http.statusCode==403) &&
+           [safe valueForHTTPHeaderField:@"Authorization"].length &&
+           ![self responseIndicatesRateLimit:http]) {
+            NSMutableURLRequest *anonymous=[safe mutableCopy];
+            [anonymous setValue:nil forHTTPHeaderField:@"Authorization"];
+            [self performRequest:anonymous allowingAnonymousRetry:NO completion:completion];
+            return;
+        }
+        completion(data,http,failure);
     }] resume];
+}
++ (NSString *)headerField:(NSString *)name inResponse:(NSHTTPURLResponse *)response {
+    for(NSString *key in response.allHeaderFields)
+        if([key caseInsensitiveCompare:name]==NSOrderedSame)
+            return [response.allHeaderFields[key] description];
+    return nil;
+}
++ (BOOL)responseIndicatesRateLimit:(NSHTTPURLResponse *)response {
+    if(!response) return NO;
+    if(response.statusCode==429) return YES;
+    if(response.statusCode!=403) return NO;
+    // GitHub reports both exhausted buckets the same way: 403 with the limit
+    // headers present and remaining at zero. A secondary-limit rejection carries
+    // Retry-After instead.
+    return [[self headerField:@"x-ratelimit-remaining" inResponse:response] isEqualToString:@"0"] ||
+        [self headerField:@"retry-after" inResponse:response].length>0;
 }
 + (NSString *)messageForStatusCode:(NSInteger)status {
     if(status==401) return @"GitHub Token 无效或已过期，请在 GitHub 访问中重新设置。";
     if(status==403) return @"GitHub 拒绝访问，请检查 Token 权限、组织授权或请求额度。";
     if(status==429) return @"GitHub 请求过于频繁，请稍后重试。";
     return [NSString stringWithFormat:@"GitHub 请求未成功（HTTP %ld），请稍后重试。",(long)status];
+}
++ (NSString *)messageForStatusCode:(NSInteger)status response:(NSHTTPURLResponse *)response {
+    if((status==403||status==429) && [self responseIndicatesRateLimit:response]) {
+        // Quota is the one 403 the plugin cannot route around, and the only durable
+        // remedy is a Token, so say that instead of implying the Token is at fault.
+        NSInteger minutes=0;
+        NSString *reset=[self headerField:@"x-ratelimit-reset" inResponse:response];
+        long long now=(long long)NSDate.date.timeIntervalSince1970;
+        if(reset.longLongValue>now) minutes=MAX(1,(NSInteger)((reset.longLongValue-now)/60));
+        NSString *retry=[self headerField:@"retry-after" inResponse:response];
+        if(!minutes && retry.intValue>0) minutes=MAX(1,retry.intValue/60);
+        return [NSString stringWithFormat:@"GitHub 请求额度已用尽（未使用 Token 时按出口 IP 计算，共享网络下只有 60 次/小时）。%@在「GitHub 访问」填入 Token 可提高额度，或稍后重试。",
+            minutes?[NSString stringWithFormat:@"约 %ld 分钟后恢复。",(long)minutes]:@""];
+    }
+    return [self messageForStatusCode:status];
 }
 @end
