@@ -2844,19 +2844,35 @@ static UIImage *FMLogoBadgeImage(CGFloat diameter) {
 // and draw's in-flight morph/pan guards used to swallow the hide request.
 // Both showed up on device as "double tap shows, but cannot hide".
 extern void FMRefreshVisibilityGestureWindows(void);
+// The gesture must never become a one-way door. Hiding keeps every guard (it
+// must not fire from a half-mounted state); restoring is unconditional, because
+// after a hide there is by definition no bead left to reach the settings page.
 - (void)toggleOrbHidden {
-    if(!self.window) { FMLog(@"visibility-gesture",@"skip:no-window"); return; }
-    if(self.settingsWindow) { FMLog(@"visibility-gesture",@"skip:settings"); return; }
     if(!FMVisibilityGestureEnabled()) { FMLog(@"visibility-gesture",@"skip:disabled"); return; }
-    if(![LCOrbitMultitask shouldShowFloatingMenu]) { FMLog(@"visibility-gesture",@"skip:menu-off"); return; }
-
     BOOL beadVisible=(self.orb && !self.orb.hidden && self.orb.superview);
-    BOOL hide=beadVisible;
     // BoolPref prefers staged settings values; drop any stale orbHidden stage
     // so the fresh write is what the immediately following redraw reads.
     [FMStaged removeObjectForKey:Pref(@"orbHidden")];
-    SetPref(@"orbHidden",@(hide));
-    FMLog(@"visibility-gesture",hide?@"hide":@"show");
+    if(beadVisible) {
+        if(!self.window) { FMLog(@"visibility-gesture",@"skip:no-window"); return; }
+        if(self.settingsWindow) { FMLog(@"visibility-gesture",@"skip:settings"); return; }
+        if(![LCOrbitMultitask shouldShowFloatingMenu]) { FMLog(@"visibility-gesture",@"skip:menu-off"); return; }
+        SetPref(@"orbHidden",@(YES));
+        FMLog(@"visibility-gesture",@"hide");
+        [self applyOrbVisibilityNow];
+        return;
+    }
+    NSMutableString *detail=[@"show" mutableCopy];
+    if(!self.window) {
+        // The hide path may have left the overlay unmounted (unmountModule clears
+        // the scene once no module is left). Rebuild before landing the state.
+        [self installIfPossible];
+        [detail appendString:self.window?@" rebuilt-ok":@" rebuilt-failed"];
+    }
+    if(self.settingsWindow) [detail appendString:@" over-settings"];
+    if(![LCOrbitMultitask shouldShowFloatingMenu]) [detail appendString:@" pending:menu-off"];
+    SetPref(@"orbHidden",@(NO));
+    FMLog(@"visibility-gesture",detail.copy);
     [self applyOrbVisibilityNow];
 }
 // Explicit, idempotent visibility landing that bypasses draw's guards.

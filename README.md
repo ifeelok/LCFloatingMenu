@@ -26,7 +26,9 @@
 **呼出 / 隐藏手势**
 - 复用 LCQuickSwitcher 真机验证过的手势引擎：`UIApplication` / `UIWindow` 的 `sendEvent:` 被动观察、强制 `UIView.multipleTouchEnabled`、被动手势识别器，**不消耗、不延迟、不修改任何客体触摸**。
 - 支持 **双指双击 / 右侧滑入 / 组合（默认，前两者都可用） / 三指轻点**，再次执行相同手势即反向切换。
-- 兼容规避：右滑起点落在微珠上视为正常拖动展开抽屉；不拦截长按，因此微珠长按进设置、宿主「数据管理」长按、无前台任务双指长按 1.2 秒恢复入口都不受影响。
+- **右缘单指长按 0.8 秒**：始终可用的独立通道，不受手势方式选择影响。LC 主界面由 SwiftUI 承载时，第二根手指的 touch 常被滚动/拖拽机制吃掉，双指手势可能收不到；单指长按不依赖多点触控投递，因此仍可靠生效。
+- **隐藏与呼出不再对称**：隐藏仍受全部守卫约束（避免在半挂载状态下误隐藏）；**呼出方向无条件落地**——overlay 窗口若已被拆掉会先重建，设置页开着、系统菜单模式中等情况都不再阻止微珠回来，日志里以 `show rebuilt-ok` / `pending:menu-off` 标注。唯一仍然全局生效的开关是「手势呼出/隐藏」本身。
+- 兼容规避：右滑起点落在微珠上视为正常拖动展开抽屉；不拦截长按，因此微珠长按进设置、宿主「数据管理」长按、无前台任务双指长按 1.2 秒恢复入口都不受影响。长按通道只作用于屏幕右缘 32pt 带内，且不会截获插件自身 overlay 窗口里的长按。
 
 **设置页**
 - 「显示与隐藏」分区提供 **隐藏微珠**、**启动时隐藏**、**手势呼出/隐藏** 三个开关与手势方式分段选择。
@@ -35,6 +37,7 @@
 
 1. 从 [Releases](https://github.com/ifeelok/LCFloatingMenu/releases) 下载 `LCFloatingMenu.dylib`，或取 [Actions](https://github.com/ifeelok/LCFloatingMenu/actions) 最新一次成功运行的 artifact（含 `SHA256SUMS.txt`）。
 2. 导入 LiveContainer 的全局 `Tweaks`，执行 **Sign All Tweaks**，覆盖原版 `LCFloatingMenu.dylib`。
+   - 较新的 LiveContainer 从 `<Tweaks 根目录>/global/` 读取全局 tweak（App Group 共享根与宿主私有根都适用）。把 dylib 放进 `global/` 子目录，客体 App 与宿主才会都加载到。
 3. 客体 App 内由全局注入生效；若要在 **LC 主界面**也生效，需在 LiveContainer 开发者模式（设置里连点版本号 5 次）开启 **Load Tweaks to LiveContainer Itself**。
 4. 配置沿用 `Documents/LCOrbit/config.json`，旧配置自动兼容。
 
@@ -42,7 +45,7 @@
 
 - 导入后微珠默认可见；点开后长按微珠可进入设置页。
 - **隐藏**：设置页「隐藏微珠」开关，或执行当前手势方式（默认双指双击 / 右侧滑入）。
-- **呼出**：执行同一手势即可，无需进设置。
+- **呼出**：执行同一手势即可，无需进设置。双指手势失灵时用**屏幕右缘单指长按 0.8 秒**（始终可用）。
 - **保底恢复**（不依赖手势）：设置页开关、长按「数据管理」、无前台任务时双指长按 1.2 秒；或直接编辑 `Documents/LCOrbit/config.json`。
 
 ### 配置键
@@ -57,7 +60,9 @@
 
 ### 排查
 
-`LCOrbitLog` 中的 `visibility-gesture` 事件会记录 `hide` / `show`，或 `skip:no-window`、`skip:settings`、`skip:disabled`、`skip:menu-off` 等跳过原因；`visibility-trigger` 记录手势模式切换。没有 `hide` / `show` 说明手势未被识别，有则说明是视图落地问题。
+`LCOrbitLog` 的 `visibility-gesture` 事件会记录 `hide`、`show`（可能带 `rebuilt-ok` / `rebuilt-failed` / `pending:menu-off` / `over-settings` 后缀），或 `skip:disabled`、`skip:no-window`、`skip:settings`、`skip:menu-off` 等隐藏方向的跳过原因；`visibility-trigger` 记录手势模式切换。
+启动后约 3.5 秒会写一条 `gesture-diag`：`mode=手势方式 hooked=已挂钩窗口数 maxTouch=见过的最大同指数 via=最后触发来源 trig=触发次数 windows=各窗口类名:hooked/ignored/raw`。
+判读方式：`maxTouch=1` 说明第二根手指从未送达（多点投递被上层吃掉，改用右缘长按）；`windows` 里主界面窗口是 `raw`/`ignored` 说明该窗口未被挂钩；有 `show` 事件但界面无变化才是视图落地问题。
 
 ## 构建
 

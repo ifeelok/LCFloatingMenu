@@ -91,6 +91,28 @@ static void AuditSharedStorage(NSSet<NSString *> *images, NSMutableArray<NSStrin
         checked++;
     }
     if(!found && !error) [lines addObject:@"shared-global no-root-tweaks-found"];
+    // Same "global" subdirectory layout as the private tweak root.
+    NSString *nestedRoot=[tweakRoot stringByAppendingPathComponent:@"global"];
+    NSError *nestedError=nil;
+    NSArray<NSString *> *nestedEntries=[NSFileManager.defaultManager
+        contentsOfDirectoryAtPath:nestedRoot error:&nestedError];
+    if(nestedError) {
+        if(nestedError.code!=NSFileReadNoSuchFileError &&
+           nestedError.code!=2 /* ENOENT */)
+            [lines addObject:[NSString stringWithFormat:
+                @"shared-global-nested read-error code=%ld",(long)nestedError.code]];
+    }
+    NSUInteger nestedChecked=0;
+    for(NSString *name in nestedEntries) {
+        if(nestedChecked>=100) { [lines addObject:@"shared-global-nested truncated=100"]; break; }
+        if(![name hasSuffix:@".dylib"] && ![name hasSuffix:@".framework"] &&
+           ![name hasSuffix:@".disabled"]) continue;
+        NSString *path=[nestedRoot stringByAppendingPathComponent:name];
+        NSString *comparison=[name isEqualToString:@"LCFloatingMenu.dylib"] ?
+            AuditBinaryComparison(path,running) : @"disk-present";
+        [lines addObject:[NSString stringWithFormat:@"shared-global-nested %@ %@",name,comparison]];
+        nestedChecked++;
+    }
     NSError *appError=nil;
     NSArray<NSString *> *apps=[NSFileManager.defaultManager contentsOfDirectoryAtPath:appsRoot error:&appError];
     if(appError) [lines addObject:[NSString stringWithFormat:
@@ -112,7 +134,7 @@ static void AuditSharedStorage(NSSet<NSString *> *images, NSMutableArray<NSStrin
             @"shared-app %@ selected=%@ FloatingMenu=%@",name,selected,comparison]];
         appCount++;
     }
-    [lines addObject:@"shared-disk reminder=install-new-FloatingMenu-in-shared-root-or-selected-folder-for-Guest-side-logs"];
+    [lines addObject:@"shared-disk reminder=install-new-FloatingMenu-in-shared-global-subfolder-or-selected-folder-for-Guest-side-logs"];
 }
 static void AuditItem(NSURL *url, BOOL recursive, NSString *scope,
                       NSSet<NSString *> *images, NSMutableArray<NSString *> *lines,
@@ -188,6 +210,17 @@ static void AuditItem(NSURL *url, BOOL recursive, NSString *scope,
                                      (long)error.code]];
         for(NSURL *item in items)
             AuditItem(item,NO,@"global",images,lines,&count);
+        // TweakLoader reads global tweaks from a "global" subdirectory of the tweak
+        // root (LC_TWEAKS_FOLDER_ROOT/global). Scanning the flat root only made
+        // installed tweaks show up as absent/not-observed after that layout change.
+        NSError *nestedError=nil;
+        NSArray<NSURL *> *nestedItems=[NSFileManager.defaultManager
+            contentsOfDirectoryAtURL:[NSURL fileURLWithPath:[root stringByAppendingPathComponent:@"global"]]
+            includingPropertiesForKeys:@[NSURLIsDirectoryKey] options:0 error:&nestedError];
+        if(!nestedError) {
+            for(NSURL *item in nestedItems)
+                AuditItem(item,YES,@"global-nested",images,lines,&count);
+        }
         NSString *selected=guest[@"LCTweakFolder"];
         if([selected isKindOfClass:NSString.class] && selected.length &&
            ![selected containsString:@"/"] && ![selected isEqualToString:@".."]) {

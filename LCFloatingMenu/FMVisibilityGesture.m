@@ -8,7 +8,13 @@
 #import <dlfcn.h>
 #import <math.h>
 
-#define LCQS_VERSION @"1.1.0"
+#define LCQS_VERSION @"1.2.0"
+
+// LCOrbit's structured runtime log (LCOrbit/Core/LCOrbitLog.h). Declared locally
+// so this file stays self-contained in the single-translation-unit build.
+@interface LCOrbitLog : NSObject
++ (void)appendEvent:(NSString *)event details:(nullable id)details kind:(NSString *)kind;
+@end
 
 static NSString *const kLCSwitcherEnabledKey = @"LCGuestFloatingSwitcherEnabled";
 static NSString *const kLCSwitcherStartVisibleKey = @"LCGuestFloatingSwitcherStartVisible";
@@ -44,6 +50,7 @@ static BOOL gHandlingAppSendEvent = NO;
 static LCGuestSwitcherTriggerMode gCachedTriggerMode = LCGuestSwitcherTriggerModeTwoFingerDoubleTap;
 static const void *kLCSwitcherTapGRKey = &kLCSwitcherTapGRKey;
 static const void *kLCSwitcherEdgeGRKey = &kLCSwitcherEdgeGRKey;
+static const void *kLCSwitcherEdgeHoldGRKey = &kLCSwitcherEdgeHoldGRKey;
 static const void *kLCWindowHookStateKey = &kLCWindowHookStateKey; // @1 hooked app window, @(-1) ignored system/switcher window
 static UIImage *gCachedHostIcon = nil;
 static NSCache<NSString *, UIImage *> *gAppIconCache = nil;
@@ -2280,6 +2287,22 @@ static void LCLaunchSwitcherItem(LCGuestSwitcherAppItem *item, void (^onWillLeav
 }
 @end
 
+// Single-finger right-edge hold. This is the anti-lock channel: a one-finger
+// recognizer survives the SwiftUI-hosted LC home hierarchy, where the second
+// finger of a two-finger tap is often consumed by the scroll/drag machinery and
+// therefore never reaches the hooked window at all.
+@interface LCPassiveRightEdgeHoldGR : UILongPressGestureRecognizer
+@end
+
+@implementation LCPassiveRightEdgeHoldGR
+- (BOOL)canPreventGestureRecognizer:(UIGestureRecognizer *)preventedGestureRecognizer {
+    return NO;
+}
+- (BOOL)canBePreventedByGestureRecognizer:(UIGestureRecognizer *)preventingGestureRecognizer {
+    return NO;
+}
+@end
+
 #pragma mark - Controller & Right-Edge Swipe / Two-Finger Double Tap State Machine
 
 typedef NS_ENUM(NSInteger, LCGesturePhase) {
@@ -2385,6 +2408,33 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
                           ovBounds.size.height];
         [shared setObject:diag forKey:kLCSwitcherDiagKey];
     });
+}
+
+// One-shot runtime diagnosis written into the same log the settings page exports,
+// so "gesture never fired" can be told apart from "gesture fired but was skipped"
+// without another reproduction round.
+- (void)logGestureDiagEvent {
+    NSMutableArray<NSString *> *wins = [NSMutableArray array];
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (w.hidden) continue;
+            NSNumber *state = objc_getAssociatedObject(w, kLCWindowHookStateKey);
+            NSString *flag = !state ? @"raw" : (state.integerValue == 1 ? @"hooked" : @"ignored");
+            [wins addObject:[NSString stringWithFormat:@"%@:%@", NSStringFromClass(w.class), flag]];
+            if (wins.count >= 8) break;
+        }
+        if (wins.count >= 8) break;
+    }
+    NSString *detail = [NSString stringWithFormat:@"v%@ mode=%ld hooked=%lu maxTouch=%lu via=%@ trig=%lu windows=%@",
+                        LCQS_VERSION,
+                        (long)gCachedTriggerMode,
+                        (unsigned long)_diagAttachedWindowCount,
+                        (unsigned long)_diagMaxTouchesSeen,
+                        _diagLastVia ?: @"none",
+                        (unsigned long)_diagTriggerCount,
+                        wins.count ? [wins componentsJoinedByString:@","] : @"none"];
+    [LCOrbitLog appendEvent:@"gesture-diag" details:detail kind:@"runtime"];
 }
 
 - (void)prewarmAssetsInBackground {
@@ -2507,6 +2557,14 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.95 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self attachGestureRecognizerToAllWindows];
     });
+    // LC's home UI can finish its first window setup after both early passes
+    // (cold start, add-on tabs), so hook once more before reporting diagnostics.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self attachGestureRecognizerToAllWindows];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self logGestureDiagEvent];
+    });
 }
 
 - (void)applyStartVisiblePreferenceIfNeeded {
@@ -2627,6 +2685,19 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
         objc_setAssociatedObject(win, kLCSwitcherEdgeGRKey, edgePan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 
+    if (objc_getAssociatedObject(win, kLCSwitcherEdgeHoldGRKey) == nil) {
+        LCPassiveRightEdgeHoldGR *edgeHold = [[LCPassiveRightEdgeHoldGR alloc] initWithTarget:self action:@selector(handleWindowRightEdgeHold:)];
+        edgeHold.numberOfTouchesRequired = 1;
+        edgeHold.minimumPressDuration = 0.8;
+        edgeHold.allowableMovement = 24.0;
+        edgeHold.cancelsTouchesInView = NO;
+        edgeHold.delaysTouchesBegan = NO;
+        edgeHold.delaysTouchesEnded = NO;
+        edgeHold.delegate = self;
+        [win addGestureRecognizer:edgeHold];
+        objc_setAssociatedObject(win, kLCSwitcherEdgeHoldGRKey, edgeHold, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
     objc_setAssociatedObject(win, kLCWindowHookStateKey, @(1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
@@ -2650,7 +2721,27 @@ typedef NS_ENUM(NSInteger, LCEdgeSwipePhase) {
     if ([gestureRecognizer isKindOfClass:LCPassiveTwoFingerDoubleTapGR.class]) {
         return LCTriggerAllowsTwoFingerDoubleTap();
     }
+    if ([gestureRecognizer isKindOfClass:LCPassiveRightEdgeHoldGR.class]) {
+        // Always armed: this is the recovery channel that works even when the
+        // selected trigger mode relies on multi-touch delivery.
+        return YES;
+    }
     return NO;
+}
+
+- (void)handleWindowRightEdgeHold:(UILongPressGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) return;
+    UIWindow *win = [gr.view isKindOfClass:UIWindow.class] ? (UIWindow *)gr.view : nil;
+    // Long-press inside the bead / switcher overlay already means "open settings",
+    // so never duplicate it as a visibility toggle.
+    Class passthrough = NSClassFromString(@"LCOrbitPassThroughWindow");
+    if (win && passthrough && [win isKindOfClass:passthrough]) return;
+    if (win && [win isKindOfClass:LCGuestSwitcherWindow.class]) return;
+    CGPoint loc = [gr locationInView:gr.view];
+    CGFloat width = gr.view.bounds.size.width;
+    if (width > 0 && loc.x < width - 32.0) return; // right-edge band only
+    _diagLastVia = @"edgeHoldGR";
+    [self triggerToggleFromWindow:win fromRightEdge:YES suggestedCenterY:loc.y];
 }
 
 - (void)handleWindowTwoFingerDoubleTap:(UITapGestureRecognizer *)gr {
@@ -3315,10 +3406,25 @@ static CGFloat LCDistanceBetweenPoints(CGPoint a, CGPoint b) {
 
 static BOOL LCIsSafeMultiTouchContainerView(UIView *view) {
     if (!view ||
-        [view isKindOfClass:UIControl.class] ||
         [view isKindOfClass:LCGuestSwitcherWindow.class] ||
         [view isKindOfClass:UITextView.class] ||
         [view conformsToProtocol:@protocol(UITextInput)]) {
+        return NO;
+    }
+    // A blanket UIControl exclusion used to disable multi-touch for the whole hit
+    // chain. UIKit's responder chain inside an app that hosts its home UI in
+    // SwiftUI (LiveContainerSwiftUI) runs through UIControl-derived routing views,
+    // so the second finger of a two-finger tap was filtered out before it could
+    // ever reach a hooked window. Only controls that need exclusive single-finger
+    // tracking are excluded now.
+    if ([view isKindOfClass:UIControl.class] &&
+        ([view isKindOfClass:UIButton.class] ||
+         [view isKindOfClass:UISwitch.class] ||
+         [view isKindOfClass:UISlider.class] ||
+         [view isKindOfClass:UISegmentedControl.class] ||
+         [view isKindOfClass:UIStepper.class] ||
+         [view isKindOfClass:UIPageControl.class] ||
+         [view isKindOfClass:UIRefreshControl.class])) {
         return NO;
     }
     UIWindow *ownerWin = [view isKindOfClass:UIWindow.class] ? (UIWindow *)view : view.window;
