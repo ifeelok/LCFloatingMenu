@@ -1,12 +1,18 @@
 name: Build LCFloatingMenu.dylib
 
+# Manual only. GitHub-hosted macOS runners are rarely allocated for this account,
+# and a queued job that times out reports "cancelled" after 15 minutes, which looks
+# like a build failure in the run list. Releases are produced from a local build
+# (scripts/build.sh) and uploaded with gh; this workflow is for reproducing a build
+# on demand, not for every push.
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
-  pull_request:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: "Also create/refresh a GitHub Release for this tag (leave empty for a build only)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -15,6 +21,7 @@ jobs:
   build:
     # Xcode and the iPhoneOS SDK are preinstalled on GitHub-hosted macOS runners.
     runs-on: macos-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -40,12 +47,21 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # Pushing a v* tag additionally publishes a GitHub Release with the dylib.
+      # Idempotent on purpose: the release is usually created locally first, and a
+      # plain `gh release create` on an existing tag exits non-zero, which would
+      # report a false failure for a build that actually succeeded.
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: ${{ inputs.publish_tag != '' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            dist/LCFloatingMenu.dylib dist/SHA256SUMS.txt \
-            --generate-notes
+          set -euo pipefail
+          tag="${{ inputs.publish_tag }}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag \
+              dist/LCFloatingMenu.dylib dist/SHA256SUMS.txt
+          else
+            gh release upload "$tag" \
+              dist/LCFloatingMenu.dylib dist/SHA256SUMS.txt --clobber
+          fi
+          gh release view "$tag"
