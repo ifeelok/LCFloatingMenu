@@ -6,6 +6,17 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)installDownloadedPlugin:(NSData *)binary
                 expectedSHA256:(NSString *)digest
                           error:(NSError * _Nullable * _Nullable)error;
+// Which file of this plugin is actually mapped into the process, from the symbol's
+// own image header. This is the only answer that cannot drift from what loads:
+// TweakLoader scans `<Tweaks>/global/`, so a copy in the folder root is invisible.
++ (nullable NSString *)loadedPluginPath;
+// The file an update must replace: the loaded one when it lives under the host's
+// Tweaks root, otherwise `<Tweaks>/global/LCFloatingMenu.dylib`, otherwise the
+// legacy `<Tweaks>/LCFloatingMenu.dylib`. Nil when no candidate exists to replace.
++ (nullable NSString *)pluginDestinationPath;
+// Both a loaded/`global/` copy and a legacy root copy present: updating one leaves
+// the other behind as a stale version, so the UI has to say which one changed.
++ (BOOL)hasDuplicatePluginCopies;
 // Host-only automatic signing after replacement. Uses the LC app's existing
 // ZSign entry, verifies the resulting signature and rolls back on failure.
 // Completion is delivered on the main queue only after signing finishes.

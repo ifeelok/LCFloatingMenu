@@ -6,6 +6,7 @@ import sys
 root = pathlib.Path(sys.argv[1])
 menu_path = root / "LCFloatingMenu/LCFloatingMenu.m"
 github_path = root / "LCOrbit/Core/LCOrbitGitHub.m"
+updater = (root / "LCOrbit/Core/LCOrbitPluginUpdater.m").read_text(encoding="utf-8")
 github_h_path = root / "LCOrbit/Core/LCOrbitGitHub.h"
 release_path = root / "LCOrbit/Core/LCOrbitUpdateRelease.m"
 gesture_path = root / "LCFloatingMenu/FMVisibilityGesture.m"
@@ -55,6 +56,18 @@ checks = [
     ("anonymous retry for a rejected token",
         "allowingAnonymousRetry:YES" in github_path.read_text(encoding="utf-8")
         and "responseIndicatesRateLimit" in github_path.read_text(encoding="utf-8")),
+    # The updater must replace the copy TweakLoader actually scans. Before this it
+    # wrote <Tweaks>/LCFloatingMenu.dylib while LC only reads <Tweaks>/global/.
+    # Invariants: one place reads LC_HOME_PATH, one place names the Tweaks folder, and
+    # both installers take their destination from the resolver. If a count grows, an
+    # installer started composing the path again and can silently update a dead file.
+    ("install target resolves global/", all(
+        needle in updater for needle in
+        ("pluginDestinationPath", "loadedPluginPath", "global/LCFloatingMenu.dylib"))),
+    ("installers never hardcode the path",
+        updater.count('getenv("LC_HOME_PATH")') == 1
+        and updater.count('@"Documents/Tweaks"') == 1
+        and updater.count("[self pluginDestinationPath]") == 2),
 ]
 
 failed = [label for label, ok in checks if not ok]

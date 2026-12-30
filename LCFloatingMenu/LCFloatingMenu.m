@@ -32,7 +32,7 @@
 
 // Semantic version is maintained here; the exact source commit is embedded
 // automatically by LCOrbit/Build/build.sh for reliable update comparison.
-#define FM_MENU_VERSION @"1.2.2"
+#define FM_MENU_VERSION @"1.2.3"
 #ifndef FM_BUILD_COMMIT
 #define FM_BUILD_COMMIT @"unknown"
 #endif
@@ -7594,6 +7594,11 @@ static BOOL sHasAttemptedAutoLaunch=NO;
         [self.automaticallyOfferedVersions addObject:version];
     }
     NSString *message=[NSString stringWithFormat:@"%@\n\n下载后将校验、替换并自动签名微珠插件；若签名失败则恢复旧插件。签名成功后会提示并在约 3 秒后自动重启 LC，可选择稍后重启。",release[@"notes"]];
+    // Naming the file that will actually change is the only way to tell a real update
+    // from one applied to a stale duplicate that nothing loads.
+    if([LCOrbitPluginUpdater hasDuplicatePluginCopies])
+        message=[message stringByAppendingFormat:@"\n\n注意：检测到两份微珠插件，本次只会替换实际加载的 %@。另一份建议删除，否则版本会长期不一致。",
+            [LCOrbitPluginUpdater pluginDestinationPath]?:@"（未知）"];
     UIAlertController *alert=[UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"发现微珠新版本 v%@",version]
         message:message preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf=self;
@@ -9310,7 +9315,14 @@ static UIView *FMDockCard(UIStackView *rows) {
     // test builds (same git HEAD, different working tree) are indistinguishable.
     FMLog(@"dylib-loaded",[NSString stringWithFormat:@"orbit-module build=%@ context=%@",
         FMCommitSummary(),hostUI?@"lc-host":@"guest"]);
-    if(hostUI) FMLog(@"host-ready",@"JSON configuration and logs in Documents/LCOrbit");
+    // The plugin paths belong in the first line of every export: after LC moved
+    // global tweaks into <Tweaks>/global/, "which file will an update replace" is the
+    // difference between a real update and one that silently never loads.
+    if(hostUI) FMLog(@"host-ready",[NSString stringWithFormat:
+        @"config=Documents/LCOrbit loaded=%@ update-target=%@ duplicates=%d",
+        [LCOrbitPluginUpdater loadedPluginPath]?:@"unknown",
+        [LCOrbitPluginUpdater pluginDestinationPath]?:@"none",
+        [LCOrbitPluginUpdater hasDuplicatePluginCopies]?1:0]);
     if(hostUI) FMApplyStartHiddenOnce();
     if(hostUI) FMInstallGuestBeadToggleListener();
     FMGestureDiagConfig([NSString stringWithFormat:@"host=%d guest=%@ orbHidden=%d startHidden=%d "

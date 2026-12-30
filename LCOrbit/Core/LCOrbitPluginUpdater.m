@@ -109,7 +109,42 @@ finish:
 }
 // Accessed only on the main queue; signing has one completion owner.
 static BOOL UAutomaticSigningInProgress=NO;
+static NSString *UTweaksRoot(void) {
+    const char *root=getenv("LC_HOME_PATH");
+    if(!root || !root[0]) return nil;
+    return [[NSString stringWithUTF8String:root] stringByAppendingPathComponent:@"Documents/Tweaks"];
+}
+// TweakLoader only reads `<root>/global/` since LC changed the directory contract,
+// while this updater historically wrote to `<root>/` itself. That mismatch makes an
+// in-app update either refuse ("plugin not found", because the live copy is one level
+// deeper) or "succeed" on a file nothing loads. The mapped image settles it.
 @implementation LCOrbitPluginUpdater
++ (NSString *)loadedPluginPath {
+    Dl_info info;
+    if(!dladdr((const void *)&UTweaksRoot,&info) || !info.dli_fname) return nil;
+    NSString *path=[NSString stringWithUTF8String:info.dli_fname];
+    return path.length?path:nil;
+}
++ (NSString *)pluginDestinationPath {
+    NSString *root=UTweaksRoot();
+    if(!root) return nil;
+    NSString *loaded=[self loadedPluginPath];
+    // Only trust the mapped path while it stays inside the host's own Tweaks folder:
+    // a bundle, an assigned Guest folder and the shared LC root are never touched.
+    if(loaded.length && URegular(loaded) &&
+       [[loaded stringByDeletingLastPathComponent] hasPrefix:[root stringByAppendingPathComponent:@"global"]])
+        return loaded;
+    NSString *global=[root stringByAppendingPathComponent:@"global/LCFloatingMenu.dylib"];
+    if(URegular(global)) return global;
+    NSString *legacy=[root stringByAppendingPathComponent:@"LCFloatingMenu.dylib"];
+    return URegular(legacy)?legacy:nil;
+}
++ (BOOL)hasDuplicatePluginCopies {
+    NSString *root=UTweaksRoot();
+    if(!root) return NO;
+    return URegular([root stringByAppendingPathComponent:@"global/LCFloatingMenu.dylib"]) &&
+        URegular([root stringByAppendingPathComponent:@"LCFloatingMenu.dylib"]);
+}
 + (BOOL)replacePluginData:(NSData *)binary expectedSHA256:(NSString *)digest
              destination:(NSString *)destination
                    error:(NSError **)error {
@@ -138,14 +173,12 @@ static BOOL UAutomaticSigningInProgress=NO;
 }
 + (BOOL)installDownloadedPlugin:(NSData *)binary expectedSHA256:(NSString *)digest error:(NSError **)error {
     if(![LCOrbitHost isHostUI]) return UFail(error,7,@"请在 LC 主界面的微珠设置中心更新插件。");
-    const char *root=getenv("LC_HOME_PATH");
-    if(!root || !root[0]) return UFail(error,8,@"无法找到 LC 私有插件目录，未进行替换。");
-    NSString *home=[NSString stringWithUTF8String:root];
-    NSString *directory=[home stringByAppendingPathComponent:@"Documents/Tweaks"];
-    NSString *destination=[directory stringByAppendingPathComponent:@"LCFloatingMenu.dylib"];
-    // Only replace a plugin actually loaded from LC's own private Tweaks root.
+    if(!UTweaksRoot()) return UFail(error,8,@"无法找到 LC 私有插件目录，未进行替换。");
+    NSString *destination=[self pluginDestinationPath];
+    // Only replace a plugin actually loaded from LC's own private Tweaks tree.
     // Never tamper with a bundle, an assigned guest folder, or shared LC root.
-    if(!URegular(destination)) return UFail(error,9,@"未在 LC 私有插件目录找到微珠，请通过原生 Tweaks 页面安装一次。");
+    if(!destination) return UFail(error,9,
+        @"未在 LC 私有插件目录找到微珠（已查找 Documents/Tweaks/global/ 与 Documents/Tweaks/），请先通过原生 Tweaks 页面安装一次。");
     return [self replacePluginData:binary expectedSHA256:digest
                       destination:destination error:error];
 }
@@ -183,15 +216,12 @@ static BOOL UAutomaticSigningInProgress=NO;
             if(completion) completion(NO,UErr(12,@"LC 未配置有效的签名证书或密码。旧插件未被替换。"));
             return;
         }
-        const char *root=getenv("LC_HOME_PATH");
-        if(!root || !root[0]) {
-            if(completion) completion(NO,UErr(8,@"无法找到 LC 私有插件目录。"));
+        NSString *destination=[self pluginDestinationPath];
+        if(!destination) {
+            if(completion) completion(NO,UErr(9,@"未在 LC 私有插件目录找到微珠（已查找 Documents/Tweaks/global/ 与 Documents/Tweaks/），旧插件未被修改。"));
             return;
         }
-        NSString *destination=[[[NSString stringWithUTF8String:root]
-            stringByAppendingPathComponent:@"Documents/Tweaks"]
-            stringByAppendingPathComponent:@"LCFloatingMenu.dylib"];
-        if(!URegular(destination) || !UBinaryIsPlugin(binary) ||
+        if(!UBinaryIsPlugin(binary) ||
            !UHasMatchingDigest(binary,digest)) {
             if(completion) completion(NO,UErr(13,@"插件路径、二进制或 SHA-256 校验无效，旧插件未被修改。"));
             return;

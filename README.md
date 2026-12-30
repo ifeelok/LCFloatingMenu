@@ -147,6 +147,21 @@ bash scripts/build.sh
 - **本仓库是 public，所以 Token 只是可选优化**：Keychain 里存着一个不可用的 Token（未授权该组织、或 fine-grained Token 关掉了公开仓库读取）会让 GitHub 对**匿名也能成功**的请求回 403。现在带 Token 的 401/403 会**自动去掉凭据重试一次**，「GitHub 拒绝访问」不再因此卡死
 - 反过来，若 403 其实是**额度**（无 Token 时按出口 IP 计 60 次/小时，共享网络很容易撞满），匿名重试无意义，因此直接报「额度已用尽 + 约 N 分钟后恢复 + 填 Token 可提高额度」。日志行 `update-check fail http=403 err=0 token=1 quota=0` 可区分两者
 
+### 更新会写到哪
+
+下载**不落临时文件**：字节在内存里累积（上限 32MB）→ 校验是 arm64 Mach-O dylib 且 `LC_ID_DYLIB == @rpath/LCFloatingMenu.dylib` → 比对 release 的 SHA-256 → 复制旧文件为 `.<uuid>.rollback` → 写 `.<uuid>.tmp` 后 `rename()` 原子替换 → 调 LC 原生 ZSign 签名并复核；任一步失败即回滚，回滚也失败则保留 `.rollback` 并把路径显示给你。全程只在宿主（LC 主界面）执行，只碰 LC 私有容器。
+
+替换目标统一由 `+[LCOrbitPluginUpdater pluginDestinationPath]` 决定，**优先实际加载的那份**（`loadedPluginPath` 由 `dladdr` 取自身镜像地址，不靠猜）：
+
+| 容器内布局 | 结果 |
+| --- | --- |
+| 只有 `Documents/Tweaks/global/…dylib` | 更新它（当前 LC 的唯一加载位置） |
+| 只有 `Documents/Tweaks/…dylib` | 更新它（旧布局兜底） |
+| 两处都有 | 更新 `global/` 那份，并提示另一份建议删除，否则版本长期分叉 |
+| 都没有／目标是目录 | 拒绝安装并报出查找过的两个路径，不新建文件 |
+
+此前这里写死为 `Documents/Tweaks/LCFloatingMenu.dylib`。LC 自 `cba0c3a` 起只扫 `<Tweaks 根>/global/`（`LCBootstrap.m:431` 与 `TweakLoader.m:94`），于是应用内更新必然失败：要么报「未找到微珠」（真实文件在 `global/` 里），要么「更新成功」而改的是根本不会被加载的那份。`host-ready` 日志行现在带 `loaded=` / `update-target=` / `duplicates=`，一眼能看出这次会改哪个文件。
+
 Release 正文**必须**带这两行，否则客户端判定「发布信息不完整」而拒绝更新（`scripts/release_meta.sh` 生成，CI 的发布步骤会自动追加）：
 
 ```
