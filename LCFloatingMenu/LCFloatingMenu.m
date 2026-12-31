@@ -32,7 +32,7 @@
 
 // Semantic version is maintained here; the exact source commit is embedded
 // automatically by LCOrbit/Build/build.sh for reliable update comparison.
-#define FM_MENU_VERSION @"1.2.4"
+#define FM_MENU_VERSION @"1.2.5"
 #ifndef FM_BUILD_COMMIT
 #define FM_BUILD_COMMIT @"unknown"
 #endif
@@ -60,6 +60,62 @@ static NSString *const FMUpdateReleaseAvailable=@"LCFloatingMenuUpdateReleaseAva
 static NSUInteger FMUpdateRequestSequence=0;
 static NSUInteger FMUpdateAcceptedSequence=0;
 static void FMLog(NSString *event,NSString *detail);   // defined with the other log helpers
+
+// Rate-limit fallback: resolve the latest tag from the
+// releases/latest redirect and the SHA-256 from the release's
+// SHA256SUMS.txt asset. Neither touches api.github.com, so the
+// unauthenticated 60/hour quota cannot block update checks.
+static void FMFetchReleaseViaRedirect(NSTimeInterval timeout,
+    void (^completion)(NSDictionary *,NSError *,NSUInteger),
+    NSUInteger sequence, NSError *apiFailure) {
+    NSURL *latest=[NSURL URLWithString:
+        @"https://github.com/" LCOrbitReleaseRepo @"/releases/latest"];
+    NSMutableURLRequest *request=[NSMutableURLRequest
+        requestWithURL:latest cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+        timeoutInterval:timeout];
+    request.HTTPMethod=@"HEAD";
+    [[NSURLSession.sharedSession dataTaskWithRequest:request
+        completionHandler:^(NSData *data,NSURLResponse *response,
+                            NSError *error) {
+        NSString *tag=response.URL.lastPathComponent;
+        if(error || ![tag hasPrefix:@"v"]) {
+            completion(nil,apiFailure,sequence); return;
+        }
+        NSString *version=[tag substringFromIndex:1];
+        NSString *base=[@"https://github.com/" LCOrbitReleaseRepo
+            stringByAppendingFormat:@"/releases/download/%@/",tag];
+        NSURL *sumsURL=[NSURL URLWithString:
+            [base stringByAppendingString:@"SHA256SUMS.txt"]];
+        [[NSURLSession.sharedSession dataTaskWithURL:sumsURL
+            completionHandler:^(NSData *sumsData,
+                                NSURLResponse *sumsResponse,
+                                NSError *sumsError) {
+            NSString *sums=sumsData?[[NSString alloc]
+                initWithData:sumsData encoding:NSUTF8StringEncoding]:nil;
+            NSString *sha=nil;
+            for(NSString *line in [sums componentsSeparatedByString:@"\n"]) {
+                if([line containsString:@"LCFloatingMenu.dylib"]) {
+                    sha=[[line componentsSeparatedByString:@" "]
+                        firstObject];
+                }
+            }
+            if(sumsError || sha.length!=64) {
+                completion(nil,apiFailure,sequence); return;
+            }
+            NSDictionary *release=@{
+                @"version":version,
+                @"commit":@"0000000000000000000000000000000000000000",
+                @"downloadURL":[base stringByAppendingString:
+                    @"LCFloatingMenu.dylib"],
+                @"sha256":[@"sha256:" stringByAppendingString:sha],
+                @"notes":@"此版本未提供更新说明。"};
+            NSError *validationError=nil;
+            NSDictionary *valid=[LCOrbitUpdateRelease
+                validatedRelease:release error:&validationError];
+            completion(valid,valid?nil:apiFailure,sequence);
+        }] resume];
+    }] resume];
+}
 static void FMFetchUpdateRelease(NSTimeInterval timeout,void (^completion)(NSDictionary *,NSError *,NSUInteger)) {
     NSUInteger sequence=++FMUpdateRequestSequence;
     NSError *requestError=nil;
@@ -76,7 +132,7 @@ static void FMFetchUpdateRelease(NSTimeInterval timeout,void (^completion)(NSDic
             NSError *failure=error?:[NSError errorWithDomain:@"LCFloatingMenu.Update" code:response.statusCode
                 userInfo:@{NSLocalizedDescriptionKey:[LCOrbitGitHub messageForStatusCode:response.statusCode
                     response:response]}];
-            completion(nil,failure,sequence);return;
+            FMFetchReleaseViaRedirect(timeout,completion,sequence,failure);return;
         }
         id json=data.length?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;
         NSError *metadataError=nil;
